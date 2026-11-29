@@ -145,6 +145,7 @@ struct CameraStream {
   std::atomic<bool> m_asyncStillInFlight{false};
   std::atomic<bool> m_burstModeActive{false};
   std::atomic<bool> m_burstSinglePending{false};
+  // Protected by m_stillMutex
   std::chrono::steady_clock::time_point m_asyncStillStartTime{};
   std::chrono::steady_clock::time_point m_burstStartTime{};
   std::chrono::steady_clock::time_point m_lastBurstFrameTime{};
@@ -195,6 +196,9 @@ struct CameraStream {
       }
     }
     m_completedStills.clear();
+    m_asyncStillStartTime = std::chrono::steady_clock::time_point{};
+    m_burstStartTime = std::chrono::steady_clock::time_point{};
+    m_lastBurstFrameTime = std::chrono::steady_clock::time_point{};
   }
 
   void updateExposureMetadata(const libcamera::ControlList &metadata);
@@ -886,34 +890,34 @@ void CameraStream::requestCompleted(libcamera::Request *request) {
   // single-stream mode is active or dual-stream StillCapture did not fire
   if (!hadStillBuffer && vfDataPtr != nullptr && vfBytesUsed > 0 &&
       (m_burstModeActive.load() || m_burstSinglePending.load())) {
-    bool useVfForBurst = (!m_dualStreamActive || !m_stillStream ||
-                          m_stillBuffers.empty());
-    if (!useVfForBurst) {
-      auto sinceStartMs =
-          std::chrono::duration_cast<std::chrono::milliseconds>(
-              now - m_burstStartTime)
-              .count();
-      auto sinceLastMs =
-          (m_lastBurstFrameTime.time_since_epoch().count() > 0)
-              ? std::chrono::duration_cast<std::chrono::milliseconds>(
-                    now - m_lastBurstFrameTime)
-                    .count()
-              : sinceStartMs;
-      if (sinceStartMs >= 220 && sinceLastMs >= 220) {
-        useVfForBurst = true;
+    std::lock_guard<std::mutex> lock(m_stillMutex);
+    if (m_burstModeActive.load() || m_burstSinglePending.load()) {
+      bool useVfForBurst =
+          (!m_dualStreamActive || !m_stillStream || m_stillBuffers.empty());
+      if (!useVfForBurst) {
+        auto sinceStartMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                now - m_burstStartTime)
+                .count();
+        auto sinceLastMs =
+            (m_lastBurstFrameTime.time_since_epoch().count() > 0)
+                ? std::chrono::duration_cast<std::chrono::milliseconds>(
+                      now - m_lastBurstFrameTime)
+                      .count()
+                : sinceStartMs;
+        if (sinceStartMs >= 220 && sinceLastMs >= 220) {
+          useVfForBurst = true;
+        }
       }
-    }
 
-    if (useVfForBurst) {
-      bool intervalReady =
-          m_burstSinglePending.load() ||
-          (m_lastBurstFrameTime.time_since_epoch().count() == 0) ||
-          (std::chrono::duration_cast<std::chrono::milliseconds>(
-               now - m_lastBurstFrameTime)
-               .count() >= 125); // ~8 FPS burst rate
-      if (intervalReady) {
-        std::lock_guard<std::mutex> lock(m_stillMutex);
-        if (m_completedStills.size() < kMaxCompletedStills) {
+      if (useVfForBurst) {
+        bool intervalReady =
+            m_burstSinglePending.load() ||
+            (m_lastBurstFrameTime.time_since_epoch().count() == 0) ||
+            (std::chrono::duration_cast<std::chrono::milliseconds>(
+                 now - m_lastBurstFrameTime)
+                 .count() >= 125); // ~8 FPS burst rate
+        if (intervalReady && m_completedStills.size() < kMaxCompletedStills) {
           uint8_t *heapCopy = static_cast<uint8_t *>(std::malloc(vfBytesUsed));
           if (heapCopy) {
             std::memcpy(heapCopy, vfDataPtr, vfBytesUsed);
@@ -1591,9 +1595,19 @@ bool camera_stream_request_still(CameraStream *cam) {
     return false;
   }
 
-  bool expected = false;
-  if (!cam->m_asyncStillInFlight.compare_exchange_strong(expected, true)) {
-    return false;
+  bool useDualStream = false;
+  {
+    std::lock_guard<std::mutex> lock(cam->m_stillMutex);
+    bool expected = false;
+    if (!cam->m_asyncStillInFlight.compare_exchange_strong(expected, true)) {
+      return false;
+    }
+    cam->m_asyncStillStartTime = std::chrono::steady_clock::now();
+    useDualStream = (cam->m_dualStreamActive && cam->m_stillStream &&
+                     !cam->m_stillBuffers.empty());
+    if (useDualStream) {
+      cam->m_stillCapturePending = true;
+    }
   }
 
   std::cout << "[-] 非同期高解像度キャプチャを要求しました ("
@@ -1601,10 +1615,7 @@ bool camera_stream_request_still(CameraStream *cam) {
             << std::endl;
 
   // Path A: Dual-stream non-blocking still buffer request
-  if (cam->m_dualStreamActive && cam->m_stillStream &&
-      !cam->m_stillBuffers.empty()) {
-    cam->m_asyncStillStartTime = std::chrono::steady_clock::now();
-    cam->m_stillCapturePending = true;
+  if (useDualStream) {
     return true;
   }
 
@@ -1650,6 +1661,8 @@ bool camera_stream_poll_captured_still(CameraStream *cam,
     return false;
   }
 
+  std::chrono::steady_clock::time_point asyncStartTime{};
+  bool shouldCheckTimeout = false;
   {
     std::lock_guard<std::mutex> lock(cam->m_stillMutex);
     if (!cam->m_completedStills.empty()) {
@@ -1672,9 +1685,13 @@ bool camera_stream_poll_captured_still(CameraStream *cam,
       }
       return true;
     }
+    if (cam->m_asyncStillInFlight.load() && !cam->m_burstModeActive.load()) {
+      asyncStartTime = cam->m_asyncStillStartTime;
+      shouldCheckTimeout = true;
+    }
   }
 
-  if (!cam->m_asyncStillInFlight.load() || cam->m_burstModeActive.load()) {
+  if (!shouldCheckTimeout) {
     return false;
   }
 
@@ -1682,10 +1699,9 @@ bool camera_stream_poll_captured_still(CameraStream *cam,
   // mode-switch
   int64_t timeoutMs =
       std::max<int64_t>(2000, cam->m_shutterUsSetting.load() / 1000 + 2000);
-  auto elapsedMs =
-      std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::steady_clock::now() - cam->m_asyncStillStartTime)
-          .count();
+  auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - asyncStartTime)
+                       .count();
   if (elapsedMs < timeoutMs) {
     return false;
   }
@@ -1730,30 +1746,34 @@ void camera_stream_set_burst_mode(CameraStream *cam, bool active) {
     }
     return;
   }
-  bool prev = cam->m_burstModeActive.exchange(active);
-  if (active && !prev) {
-    auto now = std::chrono::steady_clock::now();
-    cam->m_burstStartTime = now;
-    cam->m_lastBurstFrameTime = std::chrono::steady_clock::time_point{};
-    cam->m_burstSinglePending = true;
-    cam->m_stillCapturePending = true;
-    cam->m_asyncStillStartTime = now;
-    cam->m_asyncStillInFlight = true;
-  } else if (!active && prev) {
-    std::lock_guard<std::mutex> lock(cam->m_stillMutex);
-    bool anyInUse = false;
-    for (bool u : cam->m_stillBufferInUse) {
-      if (u) {
-        anyInUse = true;
-        break;
-      }
+  std::lock_guard<std::mutex> lock(cam->m_stillMutex);
+  if (active) {
+    if (!cam->m_burstModeActive.load()) {
+      auto now = std::chrono::steady_clock::now();
+      cam->m_burstStartTime = now;
+      cam->m_lastBurstFrameTime = std::chrono::steady_clock::time_point{};
+      cam->m_asyncStillStartTime = now;
+      cam->m_burstSinglePending = true;
+      cam->m_stillCapturePending = true;
+      cam->m_asyncStillInFlight = true;
+      cam->m_burstModeActive = true;
     }
-    if (cam->m_completedStills.empty() && !anyInUse &&
-        !cam->m_stillCapturePending.load() &&
-        !cam->m_burstSinglePending.load()) {
-      cam->m_asyncStillInFlight = false;
-      if (cam->m_afSupported) {
-        cam->m_afContinuousPending = true;
+  } else {
+    if (cam->m_burstModeActive.exchange(false)) {
+      bool anyInUse = false;
+      for (bool u : cam->m_stillBufferInUse) {
+        if (u) {
+          anyInUse = true;
+          break;
+        }
+      }
+      if (cam->m_completedStills.empty() && !anyInUse &&
+          !cam->m_stillCapturePending.load() &&
+          !cam->m_burstSinglePending.load()) {
+        cam->m_asyncStillInFlight = false;
+        if (cam->m_afSupported) {
+          cam->m_afContinuousPending = true;
+        }
       }
     }
   }
