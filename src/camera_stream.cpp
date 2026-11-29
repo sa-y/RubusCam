@@ -7,7 +7,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
-#include <iostream>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -21,9 +20,20 @@
 #include <libcamera/libcamera.h>
 #include <libcamera/property_ids.h>
 
+#include "app_log.h"
+
 using namespace std::chrono_literals;
 
 namespace {
+constexpr int kViewfinderBufferCount = 4;
+
+bool decrementIfPositive(std::atomic<int> &counter) {
+  int rem = counter.load();
+  while (rem > 0 && !counter.compare_exchange_weak(rem, rem - 1)) {
+  }
+  return rem > 0;
+}
+
 struct MappedPlane {
   void *address = nullptr;
   size_t length = 0;
@@ -135,7 +145,7 @@ struct CameraStream {
   // Mutex & double-buffering for thread-safe preview access from C main loop
   std::mutex m_frameMutex;
   std::vector<uint8_t> m_latestFrame;
-  uint64_t m_frameSequence = 0;
+  std::atomic<uint64_t> m_frameSequence{0};
   bool m_hasNewFrame = false;
 
   // Synchronization & ring buffer for high-resolution still / burst capture
@@ -450,20 +460,12 @@ void CameraStream::applyStartExposureControls(
 
 void CameraStream::applyPendingExposureControls(libcamera::ControlList &ctrls) {
   // 1. Apply EV compensation only when EV was modified
-  int evRem = m_evPendingCount.load();
-  while (evRem > 0 &&
-         !m_evPendingCount.compare_exchange_weak(evRem, evRem - 1)) {
-  }
-  if (evRem > 0) {
+  if (decrementIfPositive(m_evPendingCount)) {
     ctrls.set(libcamera::controls::ExposureValue, m_evCompensation.load());
   }
 
   // 2. Apply ISO (AnalogueGain) only when ISO was modified
-  int isoRem = m_isoPendingCount.load();
-  while (isoRem > 0 &&
-         !m_isoPendingCount.compare_exchange_weak(isoRem, isoRem - 1)) {
-  }
-  if (isoRem > 0) {
+  if (decrementIfPositive(m_isoPendingCount)) {
     const int iso = m_isoSetting.load();
     if (iso > 0) {
       float gain = static_cast<float>(iso) / 100.0f;
@@ -475,11 +477,7 @@ void CameraStream::applyPendingExposureControls(libcamera::ControlList &ctrls) {
 
   // 3. Apply Shutter Speed (ExposureTime & FrameDurationLimits) only when
   // shutter speed was modified
-  int shutterRem = m_shutterPendingCount.load();
-  while (shutterRem > 0 && !m_shutterPendingCount.compare_exchange_weak(
-                               shutterRem, shutterRem - 1)) {
-  }
-  if (shutterRem > 0) {
+  if (decrementIfPositive(m_shutterPendingCount)) {
     const int32_t shutterUs = m_shutterUsSetting.load();
     if (shutterUs > 0) {
       ctrls.set(libcamera::controls::ExposureTime, shutterUs);
@@ -495,20 +493,12 @@ void CameraStream::applyPendingExposureControls(libcamera::ControlList &ctrls) {
   }
 
   // 4. Apply White Balance / AWB Lock when modified
-  int wbRem = m_wbPendingCount.load();
-  while (wbRem > 0 &&
-         !m_wbPendingCount.compare_exchange_weak(wbRem, wbRem - 1)) {
-  }
-  if (wbRem > 0) {
+  if (decrementIfPositive(m_wbPendingCount)) {
     applyWhiteBalanceToControlList(ctrls);
   }
 
   // 5. Apply AE Metering Mode when modified
-  int metRem = m_meteringPendingCount.load();
-  while (metRem > 0 &&
-         !m_meteringPendingCount.compare_exchange_weak(metRem, metRem - 1)) {
-  }
-  if (metRem > 0) {
+  if (decrementIfPositive(m_meteringPendingCount)) {
     applyMeteringToControlList(ctrls);
   }
 }
@@ -539,8 +529,7 @@ bool CameraStream::allocateAndMapStreams() {
   // 1. Allocate Viewfinder buffers
   int ret = m_allocator->allocate(m_stream);
   if (ret < 0) {
-    std::cerr << "[エラー] プレビュー用フレームバッファの確保に失敗しました。"
-              << std::endl;
+    APP_LOG_ERROR("[エラー] プレビュー用フレームバッファの確保に失敗しました。");
     teardownStreams();
     return false;
   }
@@ -549,10 +538,8 @@ bool CameraStream::allocateAndMapStreams() {
   if (m_dualStreamActive && m_stillStream) {
     ret = m_allocator->allocate(m_stillStream);
     if (ret < 0) {
-      std::cerr
-          << "[警告] 2系統同時バッファ確保に失敗しました (CMAメモリ不足等)。"
-          << " 単一ストリーム＋モード切替方式へフォールバックします。"
-          << std::endl;
+      APP_LOG_WARN("[警告] 2系統同時バッファ確保に失敗しました (CMAメモリ不足等)。"
+                   " 単一ストリーム＋モード切替方式へフォールバックします。");
       teardownStreams();
       return false;
     }
@@ -563,8 +550,7 @@ bool CameraStream::allocateAndMapStreams() {
       void *address = mmap(nullptr, plane.length, PROT_READ | PROT_WRITE,
                            MAP_SHARED, plane.fd.get(), 0);
       if (address == MAP_FAILED) {
-        std::cerr << "[警告] 静止画フレームバッファの mmap に失敗しました。"
-                  << std::endl;
+        APP_LOG_WARN("[警告] 静止画フレームバッファの mmap に失敗しました。");
         teardownStreams();
         return false;
       }
@@ -581,8 +567,7 @@ bool CameraStream::allocateAndMapStreams() {
     void *address = mmap(nullptr, plane.length, PROT_READ | PROT_WRITE,
                          MAP_SHARED, plane.fd.get(), 0);
     if (address == MAP_FAILED) {
-      std::cerr << "[エラー] プレビューフレームバッファの mmap に失敗しました。"
-                << std::endl;
+      APP_LOG_ERROR("[エラー] プレビューフレームバッファの mmap に失敗しました。");
       teardownStreams();
       return false;
     }
@@ -590,15 +575,14 @@ bool CameraStream::allocateAndMapStreams() {
 
     std::unique_ptr<libcamera::Request> request = m_camera->createRequest();
     if (!request) {
-      std::cerr << "[エラー] リクエスト作成に失敗しました。" << std::endl;
+      APP_LOG_ERROR("[エラー] リクエスト作成に失敗しました。");
       teardownStreams();
       return false;
     }
 
     ret = request->addBuffer(m_stream, buffer.get());
     if (ret < 0) {
-      std::cerr << "[エラー] バッファのリクエスト登録に失敗しました。"
-                << std::endl;
+      APP_LOG_ERROR("[エラー] バッファのリクエスト登録に失敗しました。");
       teardownStreams();
       return false;
     }
@@ -680,7 +664,7 @@ bool CameraStream::configureDualOrSingleStream() {
       vfCfg.size.width = targetVfW;
       vfCfg.size.height = targetVfH;
       vfCfg.pixelFormat = libcamera::formats::BGR888;
-      vfCfg.bufferCount = 4;
+      vfCfg.bufferCount = kViewfinderBufferCount;
 
       if (validateRgbCameraConfiguration(*dualConfig)) {
         if (m_camera->configure(dualConfig.get()) == 0) {
@@ -704,16 +688,14 @@ bool CameraStream::configureDualOrSingleStream() {
           m_dualStreamActive = true;
 
           if (allocateAndMapStreams()) {
-            std::cout
-                << "[-] マルチストリーム構成 (2系統同時) を有効化しました:"
-                << std::endl;
-            std::cout << "    * Viewfinder : " << m_width << "x" << m_height
-                      << " (" << activeVfCfg.pixelFormat.toString()
-                      << ", Stride: " << m_stride << ")" << std::endl;
-            std::cout << "    * Still      : " << m_stillWidth << "x"
-                      << m_stillHeight << " ("
-                      << activeStillCfg.pixelFormat.toString()
-                      << ", Stride: " << m_stillStride << ")" << std::endl;
+            APP_LOG_INFO("[-] マルチストリーム構成 (2系統同時) を有効化しました:");
+            APP_LOG_INFO("    * Viewfinder : %dx%d (%s, Stride: %d)", m_width,
+                         m_height, activeVfCfg.pixelFormat.toString().c_str(),
+                         m_stride);
+            APP_LOG_INFO("    * Still      : %dx%d (%s, Stride: %d)",
+                         m_stillWidth, m_stillHeight,
+                         activeStillCfg.pixelFormat.toString().c_str(),
+                         m_stillStride);
             return true;
           }
           m_dualStreamActive = false;
@@ -727,8 +709,7 @@ bool CameraStream::configureDualOrSingleStream() {
   m_config =
       m_camera->generateConfiguration({libcamera::StreamRole::Viewfinder});
   if (!m_config || m_config->empty()) {
-    std::cerr << "[エラー] カメラストリーム構成の生成に失敗しました。"
-              << std::endl;
+    APP_LOG_ERROR("[エラー] カメラストリーム構成の生成に失敗しました。");
     return false;
   }
 
@@ -736,11 +717,10 @@ bool CameraStream::configureDualOrSingleStream() {
   streamConfig.size.width = targetVfW;
   streamConfig.size.height = targetVfH;
   streamConfig.pixelFormat = libcamera::formats::BGR888;
-  streamConfig.bufferCount = 4;
+  streamConfig.bufferCount = kViewfinderBufferCount;
 
   if (!validateRgbCameraConfiguration(*m_config)) {
-    std::cerr << "[エラー] 有効なカメラストリーム構成が見つかりませんでした。"
-              << std::endl;
+    APP_LOG_ERROR("[エラー] 有効なカメラストリーム構成が見つかりませんでした。");
     return false;
   }
 
@@ -756,8 +736,7 @@ bool CameraStream::configureDualOrSingleStream() {
   m_stillHeight = targetStillH;
 
   if (m_camera->configure(m_config.get()) < 0) {
-    std::cerr << "[エラー] カメラの構成 (configure) に失敗しました。"
-              << std::endl;
+    APP_LOG_ERROR("[エラー] カメラの構成 (configure) に失敗しました。");
     return false;
   }
 
@@ -768,13 +747,11 @@ bool CameraStream::configureDualOrSingleStream() {
     return false;
   }
 
-  std::cout << "[-] ストリーム構成 (プレビュー + 撮影時高解像度切替モード):"
-            << std::endl;
-  std::cout << "    * Viewfinder : " << m_width << "x" << m_height << " ("
-            << streamConfig.pixelFormat.toString() << ", Stride: " << m_stride
-            << ")" << std::endl;
-  std::cout << "    * Still      : " << m_stillWidth << "x" << m_stillHeight
-            << " (目標解像度)" << std::endl;
+  APP_LOG_INFO("[-] ストリーム構成 (プレビュー + 撮影時高解像度切替モード):");
+  APP_LOG_INFO("    * Viewfinder : %dx%d (%s, Stride: %d)", m_width, m_height,
+               streamConfig.pixelFormat.toString().c_str(), m_stride);
+  APP_LOG_INFO("    * Still      : %dx%d (目標解像度)", m_stillWidth,
+               m_stillHeight);
 
   return true;
 }
@@ -825,7 +802,7 @@ void CameraStream::requestCompleted(libcamera::Request *request) {
           m_latestFrame.resize(bytesUsed);
         }
         std::memcpy(m_latestFrame.data(), dataPtr, bytesUsed);
-        m_frameSequence++;
+        m_frameSequence.fetch_add(1, std::memory_order_release);
         m_hasNewFrame = true;
       }
     }
@@ -1172,8 +1149,7 @@ bool CameraStream::captureStillByModeSwitch(uint8_t *&outData, size_t &outSize,
     m_camera->requestCompleted.connect(this, &CameraStream::requestCompleted);
     camera_stream_start(this);
   } else {
-    std::cerr << "[エラー] プレビューストリームへの復帰に失敗しました。"
-              << std::endl;
+    APP_LOG_ERROR("[エラー] プレビューストリームへの復帰に失敗しました。");
   }
 
   return captured;
@@ -1188,9 +1164,8 @@ bool CameraStream::captureStillWithFallback(uint8_t *&outData, size_t &outSize,
     return true;
   }
 
-  std::cerr << "[警告] 高解像度モード切替撮影に失敗しました。"
-               "プレビューフレームへフォールバックします。"
-            << std::endl;
+  APP_LOG_WARN("[警告] 高解像度モード切替撮影に失敗しました。"
+               "プレビューフレームへフォールバックします。");
   std::lock_guard<std::mutex> lock(m_frameMutex);
   if (m_latestFrame.empty()) {
     outData = nullptr;
@@ -1250,14 +1225,13 @@ bool camera_stream_init(CameraStream *cam, int width, int height) {
   cam->m_cameraManager = std::make_unique<libcamera::CameraManager>();
   int ret = cam->m_cameraManager->start();
   if (ret) {
-    std::cerr << "[エラー] CameraManager の起動に失敗しました (ret: " << ret
-              << ")" << std::endl;
+    APP_LOG_ERROR("[エラー] CameraManager の起動に失敗しました (ret: %d)", ret);
     return false;
   }
 
   auto cameras = cam->m_cameraManager->cameras();
   if (cameras.empty()) {
-    std::cerr << "[エラー] 接続されているカメラが見つかりません。" << std::endl;
+    APP_LOG_ERROR("[エラー] 接続されているカメラが見つかりません。");
     cam->m_cameraManager->stop();
     cam->m_cameraManager.reset();
     return false;
@@ -1267,19 +1241,19 @@ bool camera_stream_init(CameraStream *cam, int width, int height) {
   cam->m_camera = cameras[0];
   ret = cam->m_camera->acquire();
   if (ret) {
-    std::cerr << "[エラー] カメラの取得 (acquire) に失敗しました: "
-              << cam->m_camera->id() << std::endl;
+    APP_LOG_ERROR("[エラー] カメラの取得 (acquire) に失敗しました: %s",
+                  cam->m_camera->id().c_str());
     cam->m_camera.reset();
     cam->m_cameraManager->stop();
     cam->m_cameraManager.reset();
     return false;
   }
 
-  std::cout << "[-] カメラを検出しました: " << cam->m_camera->id() << std::endl;
+  APP_LOG_INFO("[-] カメラを検出しました: %s", cam->m_camera->id().c_str());
   if (const auto modelProp =
           cam->m_camera->properties().get(libcamera::properties::Model)) {
     cam->m_cameraModel = std::string("Raspberry Pi ") + std::string(*modelProp);
-    std::cout << "[-] センサーモデル: " << cam->m_cameraModel << std::endl;
+    APP_LOG_INFO("[-] センサーモデル: %s", cam->m_cameraModel.c_str());
   } else {
     cam->m_cameraModel = cam->m_camera->id();
   }
@@ -1298,13 +1272,11 @@ bool camera_stream_init(CameraStream *cam, int width, int height) {
   const auto &controls = cam->m_camera->controls();
   if (controls.find(libcamera::controls::AfMode.id()) != controls.end()) {
     cam->m_afSupported = true;
-    std::cout << "[-] オートフォーカス (Continuous AF) に対応しています。"
-              << std::endl;
+    APP_LOG_INFO("[-] オートフォーカス (Continuous AF) に対応しています。");
   } else {
     cam->m_afSupported = false;
-    std::cout
-        << "[-] オートフォーカス非対応、または固定フォーカスとして動作します。"
-        << std::endl;
+    APP_LOG_INFO(
+        "[-] オートフォーカス非対応、または固定フォーカスとして動作します。");
   }
 
   // Connect requestCompleted signal
@@ -1334,7 +1306,7 @@ bool camera_stream_start(CameraStream *cam) {
 
   int ret = cam->m_camera->start(&controlsList);
   if (ret < 0) {
-    std::cerr << "[エラー] カメラの開始 (start) に失敗しました。" << std::endl;
+    APP_LOG_ERROR("[エラー] カメラの開始 (start) に失敗しました。");
     return false;
   }
 
@@ -1345,7 +1317,7 @@ bool camera_stream_start(CameraStream *cam) {
     cam->m_camera->queueRequest(req.get());
   }
 
-  std::cout << "[-] カメラストリームを開始しました。" << std::endl;
+  APP_LOG_INFO("[-] カメラストリームを開始しました。");
   return true;
 }
 
@@ -1432,8 +1404,8 @@ bool camera_stream_get_latest_frame(CameraStream *cam, uint8_t *out_buffer,
     return false;
 
   std::lock_guard<std::mutex> lock(cam->m_frameMutex);
-  if (!cam->m_hasNewFrame && out_sequence &&
-      *out_sequence == cam->m_frameSequence) {
+  uint64_t seq = cam->m_frameSequence.load(std::memory_order_relaxed);
+  if (!cam->m_hasNewFrame && out_sequence && *out_sequence == seq) {
     return false;
   }
 
@@ -1441,7 +1413,7 @@ bool camera_stream_get_latest_frame(CameraStream *cam, uint8_t *out_buffer,
   std::memcpy(out_buffer, cam->m_latestFrame.data(), copySize);
 
   if (out_sequence) {
-    *out_sequence = cam->m_frameSequence;
+    *out_sequence = seq;
   }
   cam->m_hasNewFrame = false;
   return true;
@@ -1452,7 +1424,7 @@ bool camera_stream_set_ev(CameraStream *cam, float ev) {
     return false;
   float clamped = std::clamp(ev, -3.0f, 3.0f);
   cam->m_evCompensation = clamped;
-  cam->m_evPendingCount = 4;
+  cam->m_evPendingCount = kViewfinderBufferCount;
   return true;
 }
 
@@ -1461,7 +1433,7 @@ bool camera_stream_set_iso(CameraStream *cam, int iso) {
     return false;
   int clamped = iso > 0 ? std::clamp(iso, 100, 3200) : 0;
   if (cam->m_isoSetting.exchange(clamped) != clamped) {
-    cam->m_isoPendingCount = 4;
+    cam->m_isoPendingCount = kViewfinderBufferCount;
   }
   return true;
 }
@@ -1472,7 +1444,7 @@ bool camera_stream_set_shutter_speed(CameraStream *cam,
     return false;
   int32_t clamped = exposure_time_us > 0 ? exposure_time_us : 0;
   if (cam->m_shutterUsSetting.exchange(clamped) != clamped) {
-    cam->m_shutterPendingCount = 4;
+    cam->m_shutterPendingCount = kViewfinderBufferCount;
   }
   return true;
 }
@@ -1485,7 +1457,7 @@ bool camera_stream_set_wb_mode(CameraStream *cam, CameraWbMode mode) {
                  static_cast<int>(CAMERA_WB_MODE_KELVIN));
   cam->m_awbLocked = false;
   cam->m_wbMode = clamped;
-  cam->m_wbPendingCount = 4;
+  cam->m_wbPendingCount = kViewfinderBufferCount;
   return true;
 }
 
@@ -1496,7 +1468,7 @@ bool camera_stream_set_wb_kelvin(CameraStream *cam, int kelvin) {
   cam->m_wbKelvin = clamped;
   cam->m_awbLocked = false;
   cam->m_wbMode = static_cast<int>(CAMERA_WB_MODE_KELVIN);
-  cam->m_wbPendingCount = 4;
+  cam->m_wbPendingCount = kViewfinderBufferCount;
   return true;
 }
 
@@ -1517,7 +1489,7 @@ bool camera_stream_set_awb_lock(CameraStream *cam, bool locked) {
     cam->m_lockedBlueGain = curB;
   }
   cam->m_awbLocked = locked;
-  cam->m_wbPendingCount = 4;
+  cam->m_wbPendingCount = kViewfinderBufferCount;
   return true;
 }
 
@@ -1529,7 +1501,7 @@ bool camera_stream_set_metering_mode(CameraStream *cam,
                            static_cast<int>(CAMERA_METERING_MATRIX),
                            static_cast<int>(CAMERA_METERING_SPOT));
   cam->m_meteringMode = clamped;
-  cam->m_meteringPendingCount = 4;
+  cam->m_meteringPendingCount = kViewfinderBufferCount;
   return true;
 }
 
@@ -1555,12 +1527,11 @@ bool camera_stream_trigger_touch_af(CameraStream *cam, float norm_x,
     cam->m_afNormY = norm_y;
     cam->m_afUseCustomWindow = true;
     cam->m_afRestoreContinuousOnDone = false;
-    std::cout << "[-] タッチAFを実行中 (座標: " << norm_x << ", " << norm_y
-              << ")..." << std::endl;
+    APP_LOG_INFO("[-] タッチAFを実行中 (座標: %.2f, %.2f)...", norm_x, norm_y);
   } else {
     cam->m_afUseCustomWindow = false;
     cam->m_afRestoreContinuousOnDone = true;
-    std::cout << "[-] オートフォーカスを再調整中..." << std::endl;
+    APP_LOG_INFO("[-] オートフォーカスを再調整中...");
   }
 
   cam->m_afState = libcamera::controls::AfStateScanning;
@@ -1610,9 +1581,8 @@ bool camera_stream_request_still(CameraStream *cam) {
     }
   }
 
-  std::cout << "[-] 非同期高解像度キャプチャを要求しました ("
-            << cam->m_stillWidth << "x" << cam->m_stillHeight << ")..."
-            << std::endl;
+  APP_LOG_INFO("[-] 非同期高解像度キャプチャを要求しました (%dx%d)...",
+               cam->m_stillWidth, cam->m_stillHeight);
 
   // Path A: Dual-stream non-blocking still buffer request
   if (useDualStream) {
@@ -1707,9 +1677,8 @@ bool camera_stream_poll_captured_still(CameraStream *cam,
   }
 
   cam->m_stillCapturePending = false;
-  std::cerr << "[警告] 非同期マルチストリーム取得がタイムアウトしました。"
-               "モード切替キャプチャへフォールバックします。"
-            << std::endl;
+  APP_LOG_WARN("[警告] 非同期マルチストリーム取得がタイムアウトしました。"
+               "モード切替キャプチャへフォールバックします。");
 
   uint8_t *heapBuf = nullptr;
   size_t bufSize = 0;
@@ -1784,12 +1753,7 @@ bool camera_stream_is_burst_mode(const CameraStream *cam) {
 }
 
 uint64_t camera_stream_get_frame_sequence(const CameraStream *cam) {
-  if (!cam) {
-    return 0;
-  }
-  std::lock_guard<std::mutex> lock(
-      const_cast<CameraStream *>(cam)->m_frameMutex);
-  return cam->m_frameSequence;
+  return cam ? cam->m_frameSequence.load(std::memory_order_acquire) : 0;
 }
 
 } // extern "C"

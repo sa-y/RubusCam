@@ -9,6 +9,8 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_image.h>
 
+#include "app_log.h"
+
 typedef struct MemRwBuffer {
   uint8_t *data;
   size_t size;
@@ -271,8 +273,8 @@ static bool encode_and_save_job(const AsyncSaveJob *job) {
       (void *)job->raw_data, job->width, job->height, 24, effective_stride,
       format);
   if (!surface) {
-    fprintf(stderr, "[エラー] JPEG保存用サーフェスの作成に失敗しました: %s\n",
-            SDL_GetError());
+    APP_LOG_ERROR("[エラー] JPEG保存用サーフェスの作成に失敗しました: %s",
+                  SDL_GetError());
     return false;
   }
 
@@ -291,8 +293,8 @@ static bool encode_and_save_job(const AsyncSaveJob *job) {
   SDL_FreeSurface(surface);
 
   if (!enc_ok || !jpeg_data || jpeg_size < 4) {
-    fprintf(stderr, "[エラー] IMG_SaveJPG_RW による保存に失敗しました: %s\n",
-            IMG_GetError());
+    APP_LOG_ERROR("[エラー] IMG_SaveJPG_RW による保存に失敗しました: %s",
+                  IMG_GetError());
     free(jpeg_data);
     return false;
   }
@@ -391,18 +393,18 @@ static void *save_worker_thread_main(void *arg) {
     if (saved) {
       if (was_cancelled) {
         unlink(job.filepath);
-        printf("[-] バックグラウンド保存をキャンセル・破棄しました: %s\n",
-               job.filepath);
+        APP_LOG_INFO("[-] バックグラウンド保存をキャンセル・破棄しました: %s",
+                     job.filepath);
       } else {
         if (should_protect) {
           dcf_storage_set_protected(job.filepath, true);
         }
-        printf("[★保存完了] %s (%dx%d, Q:%d, Exif付加)\n", job.filepath,
-               job.width, job.height, job.jpeg_quality);
+        APP_LOG_INFO("[★保存完了] %s (%dx%d, Q:%d, Exif付加)", job.filepath,
+                     job.width, job.height, job.jpeg_quality);
       }
     } else if (!was_cancelled) {
-      fprintf(stderr, "[エラー] バックグラウンド画像保存に失敗しました: %s\n",
-              job.filepath);
+      APP_LOG_ERROR("[エラー] バックグラウンド画像保存に失敗しました: %s",
+                    job.filepath);
     }
 
     pthread_cond_broadcast(&q->cond_idle);
@@ -484,12 +486,10 @@ bool async_save_queue_push(AsyncSaveQueue *q, const char *filepath,
     bool stopping = q->stop_requested;
     pthread_mutex_unlock(&q->mutex);
     if (stopping) {
-      fprintf(stderr,
-              "[警告] バックグラウンド保存キュー停止中のため追加できません。\n");
+      APP_LOG_WARN("[警告] バックグラウンド保存キュー停止中のため追加できません。");
     } else {
-      fprintf(stderr,
-              "[警告] バックグラウンド保存キューが満杯です (%zu / %d)。\n",
-              current_count, ASYNC_SAVE_QUEUE_CAPACITY);
+      APP_LOG_WARN("[警告] バックグラウンド保存キューが満杯です (%zu / %d)。",
+                   current_count, ASYNC_SAVE_QUEUE_CAPACITY);
     }
     return false;
   }

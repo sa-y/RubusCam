@@ -8,6 +8,7 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_image.h>
 
+#include "app_log.h"
 #include "exif_writer.h"
 #include "text_renderer.h"
 
@@ -557,8 +558,8 @@ static bool load_current_photo(PlaybackManager *pm, SDL_Renderer *renderer) {
 
   SDL_Surface *surf = IMG_Load(entry->filepath);
   if (!surf) {
-    fprintf(stderr, "[エラー] 画像の読み込みに失敗しました (%s): %s\n",
-            entry->filepath, IMG_GetError());
+    APP_LOG_ERROR("[エラー] 画像の読み込みに失敗しました (%s): %s",
+                  entry->filepath, IMG_GetError());
     return false;
   }
 
@@ -721,6 +722,7 @@ void playback_manager_init(PlaybackManager *pm, DcfStorage *dcf) {
   pm->current_index = -1;
   pm->show_detail_info = true;
   pm->cached_grid_page = -1;
+  ui_pointer_clear_hover(&pm->pointer);
   reset_zoom_and_pan(pm);
 }
 
@@ -875,8 +877,8 @@ static void quick_review_discard_photo(PlaybackManager *pm) {
     set_toast(pm, "[WARN] Protected photo cannot be deleted", 2200);
   } else if (async_save_queue_cancel_or_delete(pm->save_queue, pm->dcf,
                                                pm->quick_review_filepath)) {
-    printf("[-] クイックレビュー: 直前の撮影画像を破棄しました (%s)\n",
-           pm->quick_review_filepath);
+    APP_LOG_INFO("[-] クイックレビュー: 直前の撮影画像を破棄しました (%s)",
+                 pm->quick_review_filepath);
     set_toast(pm, "Discarded last captured photo", 2200);
     playback_manager_return_to_live(pm);
   }
@@ -911,10 +913,10 @@ static void toggle_current_protection(PlaybackManager *pm) {
     entry->is_protected = new_state;
     if (new_state) {
       set_toast(pm, "[PROTECTED] Photo protected (Delete lock ON)", 2200);
-      printf("[-] プロテクト ON: %s\n", entry->filepath);
+      APP_LOG_INFO("[-] プロテクト ON: %s", entry->filepath);
     } else {
       set_toast(pm, "[UNPROTECTED] Photo protection removed", 2200);
-      printf("[-] プロテクト OFF: %s\n", entry->filepath);
+      APP_LOG_INFO("[-] プロテクト OFF: %s", entry->filepath);
     }
   } else {
     set_toast(pm, "[ERROR] Failed to change protection state", 2500);
@@ -943,7 +945,7 @@ static void execute_delete_single(PlaybackManager *pm, SDL_Renderer *renderer) {
     return;
   }
 
-  printf("[-] 削除しました: %s\n", entry->filepath);
+  APP_LOG_INFO("[-] 削除しました: %s", entry->filepath);
 
   int prev_idx = pm->current_index;
   free_current_texture(pm);
@@ -978,7 +980,7 @@ static void execute_delete_all_unprotected(PlaybackManager *pm,
     return;
   }
 
-  printf("[-] 未保護の画像を一括削除しました (%d 枚)\n", deleted);
+  APP_LOG_INFO("[-] 未保護の画像を一括削除しました (%d 枚)", deleted);
 
   free_current_texture(pm);
   free_grid_textures(pm);
@@ -1320,13 +1322,21 @@ static void update_pip_pan_from_point(PlaybackManager *pm, int x, int y) {
 }
 
 static bool is_btn_hovered(const PlaybackManager *pm, const SDL_Rect *r) {
-  return pm && ui_rect_contains(r, pm->pointer_x, pm->pointer_y);
+  return pm && ui_pointer_hovered(&pm->pointer, r);
 }
 
 static bool is_btn_pressed(const PlaybackManager *pm, const SDL_Rect *r) {
-  return pm && pm->pointer_down &&
-         ui_rect_contains(r, pm->down_start_x, pm->down_start_y) &&
-         ui_rect_contains(r, pm->pointer_x, pm->pointer_y);
+  return pm && ui_pointer_pressed(&pm->pointer, r);
+}
+
+void playback_manager_clear_hover(PlaybackManager *pm) {
+  if (pm) {
+    ui_pointer_clear_hover(&pm->pointer);
+  }
+}
+
+bool playback_manager_is_pointer_down(const PlaybackManager *pm) {
+  return pm && pm->pointer.down;
 }
 
 bool playback_manager_handle_pointer_down(PlaybackManager *pm,
@@ -1337,11 +1347,11 @@ bool playback_manager_handle_pointer_down(PlaybackManager *pm,
     return false;
   }
 
-  pm->pointer_x = x;
-  pm->pointer_y = y;
-  pm->pointer_down = true;
-  pm->down_start_x = x;
-  pm->down_start_y = y;
+  pm->pointer.x = x;
+  pm->pointer.y = y;
+  pm->pointer.down = true;
+  pm->pointer.down_x = x;
+  pm->pointer.down_y = y;
   pm->last_drag_x = x;
   pm->last_drag_y = y;
   pm->is_dragging = false;
@@ -1366,8 +1376,8 @@ bool playback_manager_handle_pointer_move(PlaybackManager *pm,
     return false;
   }
 
-  pm->pointer_x = x;
-  pm->pointer_y = y;
+  pm->pointer.x = x;
+  pm->pointer.y = y;
 
   if (pm->mode == APP_MODE_LIVE) {
     return false;
@@ -1383,7 +1393,7 @@ bool playback_manager_handle_pointer_move(PlaybackManager *pm,
     return true;
   }
 
-  if (!pm->pointer_down) {
+  if (!pm->pointer.down) {
     return true;
   }
 
@@ -1392,8 +1402,8 @@ bool playback_manager_handle_pointer_move(PlaybackManager *pm,
     return true;
   }
 
-  int total_dx = x - pm->down_start_x;
-  int total_dy = y - pm->down_start_y;
+  int total_dx = x - pm->pointer.down_x;
+  int total_dy = y - pm->pointer.down_y;
   if (!pm->is_dragging && (abs(total_dx) > 10 || abs(total_dy) > 10)) {
     pm->is_dragging = true;
   }
@@ -1421,13 +1431,13 @@ bool playback_manager_handle_pointer_up(PlaybackManager *pm,
     return false;
   }
 
-  pm->pointer_x = x;
-  pm->pointer_y = y;
+  pm->pointer.x = x;
+  pm->pointer.y = y;
   bool was_dragging = pm->is_dragging;
   bool was_pip = pm->dragging_pip_map;
-  int start_x = pm->down_start_x;
-  int start_y = pm->down_start_y;
-  pm->pointer_down = false;
+  int start_x = pm->pointer.down_x;
+  int start_y = pm->pointer.down_y;
+  pm->pointer.down = false;
   pm->is_dragging = false;
   pm->dragging_pip_map = false;
 
@@ -1437,26 +1447,22 @@ bool playback_manager_handle_pointer_up(PlaybackManager *pm,
 
   /* 1. Quick Review mode */
   if (pm->mode == APP_MODE_QUICK_REVIEW) {
-    if (ui_rect_contains(&pm->qr_btn_delete, x, y) &&
-        ui_rect_contains(&pm->qr_btn_delete, start_x, start_y)) {
+    if (ui_rect_clicked(&pm->qr_btn_delete, start_x, start_y, x, y)) {
       quick_review_discard_photo(pm);
       return true;
     }
 
-    if (ui_rect_contains(&pm->qr_btn_protect, x, y) &&
-        ui_rect_contains(&pm->qr_btn_protect, start_x, start_y)) {
+    if (ui_rect_clicked(&pm->qr_btn_protect, start_x, start_y, x, y)) {
       quick_review_toggle_protection(pm);
       return true;
     }
 
-    if (ui_rect_contains(&pm->qr_btn_playback, x, y) &&
-        ui_rect_contains(&pm->qr_btn_playback, start_x, start_y)) {
+    if (ui_rect_clicked(&pm->qr_btn_playback, start_x, start_y, x, y)) {
       playback_manager_enter_playback(pm, renderer, pm->quick_review_filepath);
       return true;
     }
 
-    if (ui_rect_contains(&pm->qr_btn_live, x, y) &&
-        ui_rect_contains(&pm->qr_btn_live, start_x, start_y)) {
+    if (ui_rect_clicked(&pm->qr_btn_live, start_x, start_y, x, y)) {
       playback_manager_return_to_live(pm);
       return true;
     }
@@ -1471,8 +1477,7 @@ bool playback_manager_handle_pointer_up(PlaybackManager *pm,
   /* 2. Delete Confirmation Modal Dialog */
   if (pm->delete_dialog_open) {
     for (int i = 0; i < 3; ++i) {
-      if (ui_rect_contains(&pm->dlg_option_rects[i], x, y) &&
-          ui_rect_contains(&pm->dlg_option_rects[i], start_x, start_y)) {
+      if (ui_rect_clicked(&pm->dlg_option_rects[i], start_x, start_y, x, y)) {
         pm->delete_dialog_open = false;
         if (i == 0) {
           execute_delete_single(pm, renderer);
@@ -1524,14 +1529,12 @@ bool playback_manager_handle_pointer_up(PlaybackManager *pm,
       return true;
     }
 
-    if (ui_rect_contains(&pm->grid_btn_live, x, y) &&
-        ui_rect_contains(&pm->grid_btn_live, start_x, start_y)) {
+    if (ui_rect_clicked(&pm->grid_btn_live, start_x, start_y, x, y)) {
       playback_manager_return_to_live(pm);
       return true;
     }
 
-    if (ui_rect_contains(&pm->grid_btn_mode, x, y) &&
-        ui_rect_contains(&pm->grid_btn_mode, start_x, start_y)) {
+    if (ui_rect_clicked(&pm->grid_btn_mode, start_x, start_y, x, y)) {
       if (pm->view_mode == PLAY_VIEW_GRID_3X3) {
         pm->view_mode = PLAY_VIEW_GRID_4X4;
       } else {
@@ -1540,8 +1543,7 @@ bool playback_manager_handle_pointer_up(PlaybackManager *pm,
       return true;
     }
 
-    if (ui_rect_contains(&pm->grid_btn_prev_page, x, y) &&
-        ui_rect_contains(&pm->grid_btn_prev_page, start_x, start_y)) {
+    if (ui_rect_clicked(&pm->grid_btn_prev_page, start_x, start_y, x, y)) {
       pm->current_index -= per_page;
       if (pm->current_index < 0) {
         pm->current_index = 0;
@@ -1549,8 +1551,7 @@ bool playback_manager_handle_pointer_up(PlaybackManager *pm,
       return true;
     }
 
-    if (ui_rect_contains(&pm->grid_btn_next_page, x, y) &&
-        ui_rect_contains(&pm->grid_btn_next_page, start_x, start_y)) {
+    if (ui_rect_clicked(&pm->grid_btn_next_page, start_x, start_y, x, y)) {
       pm->current_index += per_page;
       if (pm->current_index >= count) {
         pm->current_index = count - 1;
@@ -1558,14 +1559,12 @@ bool playback_manager_handle_pointer_up(PlaybackManager *pm,
       return true;
     }
 
-    if (ui_rect_contains(&pm->grid_btn_lock, x, y) &&
-        ui_rect_contains(&pm->grid_btn_lock, start_x, start_y)) {
+    if (ui_rect_clicked(&pm->grid_btn_lock, start_x, start_y, x, y)) {
       toggle_current_protection(pm);
       return true;
     }
 
-    if (ui_rect_contains(&pm->grid_btn_delete, x, y) &&
-        ui_rect_contains(&pm->grid_btn_delete, start_x, start_y)) {
+    if (ui_rect_clicked(&pm->grid_btn_delete, start_x, start_y, x, y)) {
       pm->delete_dialog_open = true;
       pm->delete_dialog_selection = 0;
       return true;
@@ -1576,8 +1575,7 @@ bool playback_manager_handle_pointer_up(PlaybackManager *pm,
     for (int i = 0; i < per_page; ++i) {
       int media_idx = pm->grid_cell_media_indices[i];
       if (media_idx >= 0 && media_idx < count &&
-          ui_rect_contains(&pm->grid_cell_rects[i], x, y) &&
-          ui_rect_contains(&pm->grid_cell_rects[i], start_x, start_y)) {
+          ui_rect_clicked(&pm->grid_cell_rects[i], start_x, start_y, x, y)) {
         pm->current_index = media_idx;
         pm->view_mode = PLAY_VIEW_SINGLE;
         load_current_photo(pm, renderer);
@@ -1610,21 +1608,18 @@ bool playback_manager_handle_pointer_up(PlaybackManager *pm,
   }
 
   /* Top toolbar buttons in Single View */
-  if (ui_rect_contains(&pm->pb_btn_live, x, y) &&
-      ui_rect_contains(&pm->pb_btn_live, start_x, start_y)) {
+  if (ui_rect_clicked(&pm->pb_btn_live, start_x, start_y, x, y)) {
     playback_manager_return_to_live(pm);
     return true;
   }
 
-  if (ui_rect_contains(&pm->pb_btn_grid, x, y) &&
-      ui_rect_contains(&pm->pb_btn_grid, start_x, start_y)) {
+  if (ui_rect_clicked(&pm->pb_btn_grid, start_x, start_y, x, y)) {
     reset_zoom_and_pan(pm);
     pm->view_mode = PLAY_VIEW_GRID_3X3;
     return true;
   }
 
-  if (ui_rect_contains(&pm->pb_btn_zoom_in, x, y) &&
-      ui_rect_contains(&pm->pb_btn_zoom_in, start_x, start_y)) {
+  if (ui_rect_clicked(&pm->pb_btn_zoom_in, start_x, start_y, x, y)) {
     if (pm->zoom_step_index < ZOOM_STEP_COUNT - 1) {
       pm->zoom_step_index++;
       clamp_pan_center(pm);
@@ -1632,8 +1627,7 @@ bool playback_manager_handle_pointer_up(PlaybackManager *pm,
     return true;
   }
 
-  if (ui_rect_contains(&pm->pb_btn_zoom_out, x, y) &&
-      ui_rect_contains(&pm->pb_btn_zoom_out, start_x, start_y)) {
+  if (ui_rect_clicked(&pm->pb_btn_zoom_out, start_x, start_y, x, y)) {
     if (pm->zoom_step_index > 0) {
       pm->zoom_step_index--;
       clamp_pan_center(pm);
@@ -1643,26 +1637,22 @@ bool playback_manager_handle_pointer_up(PlaybackManager *pm,
     return true;
   }
 
-  if (ui_rect_contains(&pm->pb_btn_zoom_reset, x, y) &&
-      ui_rect_contains(&pm->pb_btn_zoom_reset, start_x, start_y)) {
+  if (ui_rect_clicked(&pm->pb_btn_zoom_reset, start_x, start_y, x, y)) {
     reset_zoom_and_pan(pm);
     return true;
   }
 
-  if (ui_rect_contains(&pm->pb_btn_info, x, y) &&
-      ui_rect_contains(&pm->pb_btn_info, start_x, start_y)) {
+  if (ui_rect_clicked(&pm->pb_btn_info, start_x, start_y, x, y)) {
     pm->show_detail_info = !pm->show_detail_info;
     return true;
   }
 
-  if (ui_rect_contains(&pm->pb_btn_lock, x, y) &&
-      ui_rect_contains(&pm->pb_btn_lock, start_x, start_y)) {
+  if (ui_rect_clicked(&pm->pb_btn_lock, start_x, start_y, x, y)) {
     toggle_current_protection(pm);
     return true;
   }
 
-  if (ui_rect_contains(&pm->pb_btn_delete, x, y) &&
-      ui_rect_contains(&pm->pb_btn_delete, start_x, start_y)) {
+  if (ui_rect_clicked(&pm->pb_btn_delete, start_x, start_y, x, y)) {
     pm->delete_dialog_open = true;
     pm->delete_dialog_selection = 0;
     return true;
@@ -1670,14 +1660,12 @@ bool playback_manager_handle_pointer_up(PlaybackManager *pm,
 
   /* Left/Right previous/next buttons when at 1x zoom */
   if (pm->zoom_step_index == 0 && count > 1) {
-    if (ui_rect_contains(&pm->pb_btn_prev, x, y) &&
-        ui_rect_contains(&pm->pb_btn_prev, start_x, start_y)) {
+    if (ui_rect_clicked(&pm->pb_btn_prev, start_x, start_y, x, y)) {
       pm->current_index = (pm->current_index - 1 + count) % count;
       load_current_photo(pm, renderer);
       return true;
     }
-    if (ui_rect_contains(&pm->pb_btn_next, x, y) &&
-        ui_rect_contains(&pm->pb_btn_next, start_x, start_y)) {
+    if (ui_rect_clicked(&pm->pb_btn_next, start_x, start_y, x, y)) {
       pm->current_index = (pm->current_index + 1) % count;
       load_current_photo(pm, renderer);
       return true;
@@ -1719,8 +1707,8 @@ bool playback_manager_handle_wheel(PlaybackManager *pm, SDL_Renderer *renderer,
     return false;
   }
 
-  pm->pointer_x = pointer_x;
-  pm->pointer_y = pointer_y;
+  pm->pointer.x = pointer_x;
+  pm->pointer.y = pointer_y;
 
   if (pm->delete_dialog_open) {
     if (wheel_y > 0) {

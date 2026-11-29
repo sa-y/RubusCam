@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "app_log.h"
 #include "text_renderer.h"
 
 static const int ISO_PRESETS[] = {0, 100, 200, 400, 800, 1600, 3200};
@@ -234,7 +235,7 @@ static bool live_ui_cancel_active_drive(LiveUiController *ui,
       SDL_ClearQueuedAudio((SDL_AudioDeviceID)ui->audio_dev);
     }
     live_ui_play_beep(ui, 440.0f, 80, 0.20f);
-    printf("[-] セルフタイマーをキャンセルしました。\n");
+    APP_LOG_INFO("[-] セルフタイマーをキャンセルしました。");
     cancelled = true;
   }
   if (ui->burst_active || ui->burst_held_by_key || ui->burst_held_by_pointer) {
@@ -245,15 +246,15 @@ static bool live_ui_cancel_active_drive(LiveUiController *ui,
     if (camera) {
       camera_stream_set_burst_mode(camera, false);
     }
-    printf("[-] 連写終了 (計 %d 枚撮影)。\n", ui->burst_shot_count);
+    APP_LOG_INFO("[-] 連写終了 (計 %d 枚撮影)。", ui->burst_shot_count);
     cancelled = true;
   }
   if (ui->interval_active) {
     ui->interval_active = false;
     ui->interval_waiting_capture = false;
     live_ui_play_beep(ui, 440.0f, 80, 0.20f);
-    printf("[-] インターバル撮影を停止しました (計 %d 枚撮影)。\n",
-           ui->interval_shots_taken);
+    APP_LOG_INFO("[-] インターバル撮影を停止しました (計 %d 枚撮影)。",
+                 ui->interval_shots_taken);
     cancelled = true;
   }
   if (ui->aeb_active) {
@@ -265,22 +266,20 @@ static bool live_ui_cancel_active_drive(LiveUiController *ui,
       camera_stream_set_ev(camera, (float)ui->ev_step_index / 3.0f);
     }
     live_ui_play_beep(ui, 440.0f, 80, 0.20f);
-    printf("[-] オートブラケティング (AEB) を中断し、基準EV (%+.1f) "
-           "を復元しました。\n",
-           (float)ui->ev_step_index / 3.0f);
+    APP_LOG_INFO("[-] オートブラケティング (AEB) を中断し、基準EV (%+.1f) "
+                 "を復元しました。",
+                 (float)ui->ev_step_index / 3.0f);
     cancelled = true;
   }
   return cancelled;
 }
 
 static bool live_btn_hovered(const LiveUiController *ui, const SDL_Rect *r) {
-  return ui && ui_rect_contains(r, ui->pointer_x, ui->pointer_y);
+  return ui && ui_pointer_hovered(&ui->pointer, r);
 }
 
 static bool live_btn_pressed(const LiveUiController *ui, const SDL_Rect *r) {
-  return ui && ui->pointer_down &&
-         ui_rect_contains(r, ui->down_x, ui->down_y) &&
-         ui_rect_contains(r, ui->pointer_x, ui->pointer_y);
+  return ui && ui_pointer_pressed(&ui->pointer, r);
 }
 
 static void live_ui_step_ev(LiveUiController *ui, CameraStream *camera,
@@ -294,7 +293,7 @@ static void live_ui_step_ev(LiveUiController *ui, CameraStream *camera,
   ui->ev_step_index = next;
   float ev = (float)ui->ev_step_index / 3.0f;
   camera_stream_set_ev(camera, ev);
-  printf("[-] 露出補正 (EV): %+.2f EV\n", ev);
+  APP_LOG_INFO("[-] 露出補正 (EV): %+.2f EV", ev);
 }
 
 static void live_ui_set_iso_index(LiveUiController *ui, CameraStream *camera,
@@ -304,9 +303,9 @@ static void live_ui_set_iso_index(LiveUiController *ui, CameraStream *camera,
   int iso = ISO_PRESETS[ui->iso_preset_index];
   camera_stream_set_iso(camera, iso);
   if (iso == 0) {
-    printf("[-] ISO感度: Auto\n");
+    APP_LOG_INFO("[-] ISO感度: Auto");
   } else {
-    printf("[-] ISO感度: %d (手動)\n", iso);
+    APP_LOG_INFO("[-] ISO感度: %d (手動)", iso);
   }
 }
 
@@ -317,8 +316,8 @@ static void live_ui_set_shutter_index(LiveUiController *ui,
       SHUTTER_PRESET_COUNT;
   int32_t shutter_us = SHUTTER_PRESETS[ui->shutter_preset_index].exposure_us;
   camera_stream_set_shutter_speed(camera, shutter_us);
-  printf("[-] シャッタースピード: %s\n",
-         SHUTTER_PRESETS[ui->shutter_preset_index].label);
+  APP_LOG_INFO("[-] シャッタースピード: %s",
+               SHUTTER_PRESETS[ui->shutter_preset_index].label);
 }
 
 static void live_ui_set_wb_index(LiveUiController *ui, CameraStream *camera,
@@ -329,11 +328,11 @@ static void live_ui_set_wb_index(LiveUiController *ui, CameraStream *camera,
   CameraWbMode wb_mode = WB_PRESETS[ui->wb_preset_index].mode;
   if (wb_mode == CAMERA_WB_MODE_KELVIN) {
     camera_stream_set_wb_kelvin(camera, ui->wb_kelvin_value);
-    printf("[-] ホワイトバランス: %s (%dK)\n",
-           WB_PRESETS[ui->wb_preset_index].name, ui->wb_kelvin_value);
+    APP_LOG_INFO("[-] ホワイトバランス: %s (%dK)",
+                 WB_PRESETS[ui->wb_preset_index].name, ui->wb_kelvin_value);
   } else {
     camera_stream_set_wb_mode(camera, wb_mode);
-    printf("[-] ホワイトバランス: %s\n", WB_PRESETS[ui->wb_preset_index].name);
+    APP_LOG_INFO("[-] ホワイトバランス: %s", WB_PRESETS[ui->wb_preset_index].name);
   }
 }
 
@@ -348,15 +347,15 @@ static void live_ui_set_kelvin(LiveUiController *ui, CameraStream *camera,
   ui->wb_preset_index = WB_PRESET_COUNT - 1; /* CAMERA_WB_MODE_KELVIN */
   ui->awb_locked = false;
   camera_stream_set_wb_kelvin(camera, ui->wb_kelvin_value);
-  printf("[-] 色温度手動指定 (WB Kelvin): %dK\n", ui->wb_kelvin_value);
+  APP_LOG_INFO("[-] 色温度手動指定 (WB Kelvin): %dK", ui->wb_kelvin_value);
 }
 
 static void live_ui_toggle_awb_lock(LiveUiController *ui,
                                     CameraStream *camera) {
   ui->awb_locked = !ui->awb_locked;
   camera_stream_set_awb_lock(camera, ui->awb_locked);
-  printf("[-] AWBロック: %s\n",
-         ui->awb_locked ? "ON (現在の色合いで固定)" : "OFF (解除)");
+  APP_LOG_INFO("[-] AWBロック: %s",
+               ui->awb_locked ? "ON (現在の色合いで固定)" : "OFF (解除)");
 }
 
 static void live_ui_set_metering_index(LiveUiController *ui,
@@ -367,30 +366,30 @@ static void live_ui_set_metering_index(LiveUiController *ui,
   CameraMeteringMode met_mode =
       METERING_PRESETS[ui->metering_preset_index].mode;
   camera_stream_set_metering_mode(camera, met_mode);
-  printf("[-] 測光モード: %s\n",
-         METERING_PRESETS[ui->metering_preset_index].name);
+  APP_LOG_INFO("[-] 測光モード: %s",
+               METERING_PRESETS[ui->metering_preset_index].name);
 }
 
 static void live_ui_set_quality_index(LiveUiController *ui, int idx) {
   ui->quality_preset_index =
       (idx % JPEG_QUALITY_PRESET_COUNT + JPEG_QUALITY_PRESET_COUNT) %
       JPEG_QUALITY_PRESET_COUNT;
-  printf("[-] JPEG保存画質: %s\n",
-         JPEG_QUALITY_PRESETS[ui->quality_preset_index].name);
+  APP_LOG_INFO("[-] JPEG保存画質: %s",
+               JPEG_QUALITY_PRESETS[ui->quality_preset_index].name);
 }
 
 static void live_ui_set_grid_index(LiveUiController *ui, int idx) {
   ui->grid_mode_index =
       (idx % GRID_PRESET_COUNT + GRID_PRESET_COUNT) % GRID_PRESET_COUNT;
-  printf("[-] 構図ガイドグリッド: %s\n",
-         GRID_PRESETS[ui->grid_mode_index].name);
+  APP_LOG_INFO("[-] 構図ガイドグリッド: %s",
+               GRID_PRESETS[ui->grid_mode_index].name);
 }
 
 static void live_ui_set_aspect_index(LiveUiController *ui, int idx) {
   ui->aspect_mask_index =
       (idx % ASPECT_PRESET_COUNT + ASPECT_PRESET_COUNT) % ASPECT_PRESET_COUNT;
-  printf("[-] アスペクト比マスク (撮影クロップ連動): %s\n",
-         ASPECT_PRESETS[ui->aspect_mask_index].name);
+  APP_LOG_INFO("[-] アスペクト比マスク (撮影クロップ連動): %s",
+               ASPECT_PRESETS[ui->aspect_mask_index].name);
 }
 
 static void live_ui_set_drive_index(LiveUiController *ui, CameraStream *camera,
@@ -398,16 +397,16 @@ static void live_ui_set_drive_index(LiveUiController *ui, CameraStream *camera,
   live_ui_cancel_active_drive(ui, camera);
   ui->drive_mode_index =
       (idx % DRIVE_PRESET_COUNT + DRIVE_PRESET_COUNT) % DRIVE_PRESET_COUNT;
-  printf("[-] ドライブモード: %s\n", DRIVE_PRESETS[ui->drive_mode_index].name);
+  APP_LOG_INFO("[-] ドライブモード: %s", DRIVE_PRESETS[ui->drive_mode_index].name);
 }
 
 static void live_ui_set_interval_sec_index(LiveUiController *ui, int idx) {
   ui->interval_sec_index =
       (idx % INTERVAL_SEC_PRESET_COUNT + INTERVAL_SEC_PRESET_COUNT) %
       INTERVAL_SEC_PRESET_COUNT;
-  printf("[-] インターバル撮影間隔: %s (%d秒)\n",
-         INTERVAL_SEC_PRESETS[ui->interval_sec_index].label,
-         INTERVAL_SEC_PRESETS[ui->interval_sec_index].seconds);
+  APP_LOG_INFO("[-] インターバル撮影間隔: %s (%d秒)",
+               INTERVAL_SEC_PRESETS[ui->interval_sec_index].label,
+               INTERVAL_SEC_PRESETS[ui->interval_sec_index].seconds);
 }
 
 static void live_ui_set_interval_shots_index(LiveUiController *ui, int idx) {
@@ -416,17 +415,17 @@ static void live_ui_set_interval_shots_index(LiveUiController *ui, int idx) {
       INTERVAL_SHOT_PRESET_COUNT;
   int cnt = INTERVAL_SHOT_PRESETS[ui->interval_shots_index].count;
   if (cnt == 0) {
-    printf("[-] インターバル総撮影枚数: 無制限 (Inf)\n");
+    APP_LOG_INFO("[-] インターバル総撮影枚数: 無制限 (Inf)");
   } else {
-    printf("[-] インターバル総撮影枚数: %d枚\n", cnt);
+    APP_LOG_INFO("[-] インターバル総撮影枚数: %d枚", cnt);
   }
 }
 
 static void live_ui_set_aeb_step_index(LiveUiController *ui, int idx) {
   ui->aeb_step_index = (idx % AEB_STEP_PRESET_COUNT + AEB_STEP_PRESET_COUNT) %
                        AEB_STEP_PRESET_COUNT;
-  printf("[-] オートブラケティング (AEB) ステップ幅: %s\n",
-         AEB_STEP_PRESETS[ui->aeb_step_index].desc);
+  APP_LOG_INFO("[-] オートブラケティング (AEB) ステップ幅: %s",
+               AEB_STEP_PRESETS[ui->aeb_step_index].desc);
 }
 
 static void live_ui_reset_all(LiveUiController *ui, CameraStream *camera) {
@@ -456,10 +455,10 @@ static void live_ui_reset_all(LiveUiController *ui, CameraStream *camera) {
   if (camera_stream_is_af_supported(camera)) {
     camera_stream_trigger_af(camera);
   }
-  printf("[-] 露出・WB・測光・画質・構図・ドライブ設定をリセットしました "
-         "(EV: 0.0, ISO: Auto, SS: Auto, WB: Auto, Met: Matrix, JPG: %s, "
-         "Grid: Off, Aspect: Native, Drive: Single)\n",
-         JPEG_QUALITY_PRESETS[ui->quality_preset_index].name);
+  APP_LOG_INFO("[-] 露出・WB・測光・画質・構図・ドライブ設定をリセットしました "
+               "(EV: 0.0, ISO: Auto, SS: Auto, WB: Auto, Met: Matrix, JPG: %s, "
+               "Grid: Off, Aspect: Native, Drive: Single)",
+               JPEG_QUALITY_PRESETS[ui->quality_preset_index].name);
 }
 
 static void render_aspect_mask(SDL_Renderer *renderer, LiveUiController *ui) {
@@ -596,13 +595,12 @@ static bool live_ui_trigger_single_capture(LiveUiController *ui,
                                            CameraStream *camera,
                                            AsyncSaveQueue *save_queue) {
   if (camera_stream_is_still_pending(camera)) {
-    printf("[-] 撮影処理中です...\n");
+    APP_LOG_INFO("[-] 撮影処理中です...");
     return false;
   }
   if (async_save_queue_get_pending_count(save_queue) >=
       ASYNC_SAVE_QUEUE_CAPACITY) {
-    fprintf(stderr,
-            "[警告] 保存キューが満杯です。書き込み完了をお待ちください。\n");
+    APP_LOG_WARN("[警告] 保存キューが満杯です。書き込み完了をお待ちください。");
     return false;
   }
   if (camera_stream_request_still(camera)) {
@@ -619,15 +617,14 @@ static void live_ui_start_burst(LiveUiController *ui, CameraStream *camera,
   }
   if (async_save_queue_get_pending_count(save_queue) >=
       ASYNC_SAVE_QUEUE_CAPACITY) {
-    fprintf(stderr,
-            "[警告] 保存キューが満杯です。書き込み完了をお待ちください。\n");
+    APP_LOG_WARN("[警告] 保存キューが満杯です。書き込み完了をお待ちください。");
     return;
   }
   ui->active_popup = LIVE_POPUP_NONE;
   ui->burst_active = true;
   ui->burst_shot_count = 0;
   camera_stream_set_burst_mode(camera, true);
-  printf("[-] 連写モード開始 (シャッター長押し中)...\n");
+  APP_LOG_INFO("[-] 連写モード開始 (シャッター長押し中)...");
 }
 
 static void live_ui_stop_burst(LiveUiController *ui, CameraStream *camera) {
@@ -638,7 +635,7 @@ static void live_ui_stop_burst(LiveUiController *ui, CameraStream *camera) {
   if (camera) {
     camera_stream_set_burst_mode(camera, false);
   }
-  printf("[-] 連写モード終了 (計 %d 枚撮影)。\n", ui->burst_shot_count);
+  APP_LOG_INFO("[-] 連写モード終了 (計 %d 枚撮影)。", ui->burst_shot_count);
 }
 
 static void live_ui_request_shutter(LiveUiController *ui, CameraStream *camera,
@@ -664,9 +661,9 @@ static void live_ui_request_shutter(LiveUiController *ui, CameraStream *camera,
     ui->timer_start_ms = SDL_GetTicks();
     ui->timer_last_beep_ms = ui->timer_start_ms;
     live_ui_play_beep(ui, 880.0f, 70, 0.25f);
-    printf("[-] セルフタイマー開始 (%u秒)... "
-           "[Space/Esc/CANCELで中断]\n",
-           dur_ms / 1000U);
+    APP_LOG_INFO("[-] セルフタイマー開始 (%u秒)... "
+                 "[Space/Esc/CANCELで中断]",
+                 dur_ms / 1000U);
     break;
   }
 
@@ -688,11 +685,11 @@ static void live_ui_request_shutter(LiveUiController *ui, CameraStream *camera,
     ui->interval_waiting_capture = false;
     live_ui_play_beep(ui, 987.77f, 65, 0.25f);
     if (target > 0) {
-      printf("[-] インターバル撮影を開始しました (間隔: %d秒, 総枚数: %d枚)\n",
-             sec, target);
+      APP_LOG_INFO("[-] インターバル撮影を開始しました (間隔: %d秒, 総枚数: %d枚)",
+                   sec, target);
     } else {
-      printf("[-] インターバル撮影を開始しました (間隔: %d秒, 枚数: 無制限)\n",
-             sec);
+      APP_LOG_INFO("[-] インターバル撮影を開始しました (間隔: %d秒, 枚数: 無制限)",
+                   sec);
     }
     break;
   }
@@ -701,9 +698,8 @@ static void live_ui_request_shutter(LiveUiController *ui, CameraStream *camera,
     if (camera_stream_is_still_pending(camera) ||
         async_save_queue_get_pending_count(save_queue) >=
             ASYNC_SAVE_QUEUE_CAPACITY - 2) {
-      fprintf(stderr,
-              "[警告] AEB撮影を開始できません (カメラまたは保存キューが処理中"
-              "です)。\n");
+      APP_LOG_WARN("[警告] AEB撮影を開始できません (カメラまたは保存キューが処理中"
+                   "です)。");
       return;
     }
     int step = AEB_STEP_PRESETS[ui->aeb_step_index].ev_steps;
@@ -723,9 +719,9 @@ static void live_ui_request_shutter(LiveUiController *ui, CameraStream *camera,
     ui->aeb_shot_index = 0;
     ui->aeb_active = true;
 
-    printf("[-] オートブラケティング (AEB) 3枚連続撮影を開始します "
-           "(1枚目: %+.1f EV, 2枚目: %+.1f EV, 3枚目: %+.1f EV)...\n",
-           (float)base / 3.0f, (float)under / 3.0f, (float)over / 3.0f);
+    APP_LOG_INFO("[-] オートブラケティング (AEB) 3枚連続撮影を開始します "
+                 "(1枚目: %+.1f EV, 2枚目: %+.1f EV, 3枚目: %+.1f EV)...",
+                 (float)base / 3.0f, (float)under / 3.0f, (float)over / 3.0f);
 
     if (camera_stream_request_still(camera)) {
       ui->aeb_waiting_settle = false;
@@ -1422,8 +1418,7 @@ void live_ui_init(LiveUiController *ui) {
   ui->interval_sec_index = 3;    /* Default: 5s */
   ui->interval_shots_index = 2;  /* Default: 30 shots */
   ui->aeb_step_index = 2;        /* Default: +/-1.0 EV */
-  ui->pointer_x = -1;
-  ui->pointer_y = -1;
+  ui_pointer_clear_hover(&ui->pointer);
 
   /* Initialize SDL2 Audio for synthesized self-timer & shutter beep tones
    * (graceful silent fallback if no audio output device is available) */
@@ -1554,7 +1549,7 @@ bool live_ui_on_still_captured(LiveUiController *ui, CameraStream *camera,
       DRIVE_PRESETS[ui->drive_mode_index].mode == LIVE_DRIVE_BURST) {
     ui->burst_shot_count++;
     live_ui_play_beep(ui, 1480.0f, 22, 0.16f);
-    printf("[-] 連写キャプチャ: %d 枚目\n", ui->burst_shot_count);
+    APP_LOG_INFO("[-] 連写キャプチャ: %d 枚目", ui->burst_shot_count);
     if (ui->burst_active) {
       return false;
     }
@@ -1567,18 +1562,18 @@ bool live_ui_on_still_captured(LiveUiController *ui, CameraStream *camera,
     ui->interval_waiting_capture = false;
     ui->interval_shots_taken++;
     if (ui->interval_target_shots > 0) {
-      printf("[-] インターバル撮影: %d / %d 枚目完了\n",
-             ui->interval_shots_taken, ui->interval_target_shots);
+      APP_LOG_INFO("[-] インターバル撮影: %d / %d 枚目完了",
+                   ui->interval_shots_taken, ui->interval_target_shots);
       if (ui->interval_shots_taken >= ui->interval_target_shots) {
         ui->interval_active = false;
         live_ui_play_beep(ui, 1567.98f, 110, 0.28f);
-        printf("[-] インターバル撮影が完了しました (計 %d 枚)。\n",
-               ui->interval_shots_taken);
+        APP_LOG_INFO("[-] インターバル撮影が完了しました (計 %d 枚)。",
+                     ui->interval_shots_taken);
         return true;
       }
     } else {
-      printf("[-] インターバル撮影: %d 枚目完了 (無制限モード)\n",
-             ui->interval_shots_taken);
+      APP_LOG_INFO("[-] インターバル撮影: %d 枚目完了 (無制限モード)",
+                   ui->interval_shots_taken);
     }
     return false;
   }
@@ -1594,7 +1589,7 @@ bool live_ui_on_still_captured(LiveUiController *ui, CameraStream *camera,
     if (still) {
       still->exp_status.ev_compensation = shot_ev;
     }
-    printf("[-] AEB撮影: %d / 3 枚目完了 (%+.1f EV)\n", idx + 1, shot_ev);
+    APP_LOG_INFO("[-] AEB撮影: %d / 3 枚目完了 (%+.1f EV)", idx + 1, shot_ev);
 
     if (idx < 2) {
       ui->aeb_shot_index = idx + 1;
@@ -1615,8 +1610,8 @@ bool live_ui_on_still_captured(LiveUiController *ui, CameraStream *camera,
         camera_stream_set_ev(camera, (float)ui->ev_step_index / 3.0f);
       }
       live_ui_play_beep(ui, 1567.98f, 100, 0.26f);
-      printf("[-] AEB 3枚連続撮影が完了しました (基準EV %+.1f に復帰)。\n",
-             (float)ui->ev_step_index / 3.0f);
+      APP_LOG_INFO("[-] AEB 3枚連続撮影が完了しました (基準EV %+.1f に復帰)。",
+                   (float)ui->ev_step_index / 3.0f);
       return true;
     }
   }
@@ -1718,8 +1713,8 @@ void live_ui_apply_aspect_crop(const LiveUiController *ui,
   still->height = crop_h;
   still->stride = dst_stride;
   still->size = (size_t)dst_stride * (size_t)crop_h;
-  printf("[-] アスペクト比クロップ適用 (%s): %dx%d\n",
-         ASPECT_PRESETS[ui->aspect_mask_index].hud_label, crop_w, crop_h);
+  APP_LOG_INFO("[-] アスペクト比クロップ適用 (%s): %dx%d",
+               ASPECT_PRESETS[ui->aspect_mask_index].hud_label, crop_w, crop_h);
 }
 
 bool live_ui_is_quit_requested(const LiveUiController *ui) {
@@ -2208,11 +2203,11 @@ void live_ui_handle_pointer_down(LiveUiController *ui, CameraStream *camera,
     return;
   }
   if (button == SDL_BUTTON_LEFT) {
-    ui->pointer_x = x;
-    ui->pointer_y = y;
-    ui->pointer_down = true;
-    ui->down_x = x;
-    ui->down_y = y;
+    ui->pointer.x = x;
+    ui->pointer.y = y;
+    ui->pointer.down = true;
+    ui->pointer.down_x = x;
+    ui->pointer.down_y = y;
     if (camera &&
         DRIVE_PRESETS[ui->drive_mode_index].mode == LIVE_DRIVE_BURST &&
         ui_rect_contains(&ui->btn_shutter, x, y)) {
@@ -2229,8 +2224,8 @@ void live_ui_handle_pointer_move(LiveUiController *ui, int x, int y) {
   if (!ui) {
     return;
   }
-  ui->pointer_x = x;
-  ui->pointer_y = y;
+  ui->pointer.x = x;
+  ui->pointer.y = y;
 }
 
 void live_ui_handle_pointer_up(LiveUiController *ui, CameraStream *camera,
@@ -2241,11 +2236,11 @@ void live_ui_handle_pointer_up(LiveUiController *ui, CameraStream *camera,
     return;
   }
 
-  int sx = ui->down_x;
-  int sy = ui->down_y;
-  ui->pointer_x = x;
-  ui->pointer_y = y;
-  ui->pointer_down = false;
+  int sx = ui->pointer.down_x;
+  int sy = ui->pointer.down_y;
+  ui->pointer.x = x;
+  ui->pointer.y = y;
+  ui->pointer.down = false;
 
   if (ui->burst_held_by_pointer) {
     ui->burst_held_by_pointer = false;
@@ -2256,8 +2251,7 @@ void live_ui_handle_pointer_up(LiveUiController *ui, CameraStream *camera,
   }
 
   /* Top-left Settings toggle button is always interactive */
-  if (ui_rect_contains(&ui->top_btn_settings, x, y) &&
-      ui_rect_contains(&ui->top_btn_settings, sx, sy)) {
+  if (ui_rect_clicked(&ui->top_btn_settings, sx, sy, x, y)) {
     ui->settings_visible = !ui->settings_visible;
     if (!ui->settings_visible && ui->active_popup != LIVE_POPUP_DRIVE) {
       ui->active_popup = LIVE_POPUP_NONE;
@@ -2266,36 +2260,31 @@ void live_ui_handle_pointer_up(LiveUiController *ui, CameraStream *camera,
   }
 
   /* Top bar Drive button opens/toggles the Drive Mode popup */
-  if (ui_rect_contains(&ui->top_btn_drive, x, y) &&
-      ui_rect_contains(&ui->top_btn_drive, sx, sy)) {
+  if (ui_rect_clicked(&ui->top_btn_drive, sx, sy, x, y)) {
     toggle_popup(ui, LIVE_POPUP_DRIVE);
     return;
   }
 
   /* 1. Check active popup buttons first if open */
   if (ui->active_popup != LIVE_POPUP_NONE) {
-    if (ui_rect_contains(&ui->popup_btn_close, x, y) &&
-        ui_rect_contains(&ui->popup_btn_close, sx, sy)) {
+    if (ui_rect_clicked(&ui->popup_btn_close, sx, sy, x, y)) {
       ui->active_popup = LIVE_POPUP_NONE;
       return;
     }
 
     if (ui->active_popup == LIVE_POPUP_EV) {
-      if (ui_rect_contains(&ui->popup_btn_minus, x, y) &&
-          ui_rect_contains(&ui->popup_btn_minus, sx, sy)) {
+      if (ui_rect_clicked(&ui->popup_btn_minus, sx, sy, x, y)) {
         live_ui_step_ev(ui, camera, -1);
         return;
       }
-      if (ui_rect_contains(&ui->popup_btn_plus, x, y) &&
-          ui_rect_contains(&ui->popup_btn_plus, sx, sy)) {
+      if (ui_rect_clicked(&ui->popup_btn_plus, sx, sy, x, y)) {
         live_ui_step_ev(ui, camera, 1);
         return;
       }
-      if (ui_rect_contains(&ui->popup_btn_reset, x, y) &&
-          ui_rect_contains(&ui->popup_btn_reset, sx, sy)) {
+      if (ui_rect_clicked(&ui->popup_btn_reset, sx, sy, x, y)) {
         ui->ev_step_index = 0;
         camera_stream_set_ev(camera, 0.0f);
-        printf("[-] 露出補正 (EV): +0.00 EV\n");
+        APP_LOG_INFO("[-] 露出補正 (EV): +0.00 EV");
         return;
       }
       int ev_opt_limit = ui->popup_opt_count;
@@ -2306,28 +2295,24 @@ void live_ui_handle_pointer_up(LiveUiController *ui, CameraStream *camera,
         ev_opt_limit = LIVE_POPUP_MAX_OPTIONS;
       }
       for (int i = 0; i < ev_opt_limit; ++i) {
-        if (ui_rect_contains(&ui->popup_opt_rects[i], x, y) &&
-            ui_rect_contains(&ui->popup_opt_rects[i], sx, sy)) {
+        if (ui_rect_clicked(&ui->popup_opt_rects[i], sx, sy, x, y)) {
           ui->ev_step_index = EV_QUICK_STEPS[i];
           camera_stream_set_ev(camera, (float)ui->ev_step_index / 3.0f);
-          printf("[-] 露出補正 (EV): %+.2f EV\n",
-                 (float)ui->ev_step_index / 3.0f);
+          APP_LOG_INFO("[-] 露出補正 (EV): %+.2f EV",
+                       (float)ui->ev_step_index / 3.0f);
           return;
         }
       }
     } else if (ui->active_popup == LIVE_POPUP_TEMP) {
-      if (ui_rect_contains(&ui->popup_btn_minus, x, y) &&
-          ui_rect_contains(&ui->popup_btn_minus, sx, sy)) {
+      if (ui_rect_clicked(&ui->popup_btn_minus, sx, sy, x, y)) {
         live_ui_set_kelvin(ui, camera, ui->wb_kelvin_value - 500);
         return;
       }
-      if (ui_rect_contains(&ui->popup_btn_plus, x, y) &&
-          ui_rect_contains(&ui->popup_btn_plus, sx, sy)) {
+      if (ui_rect_clicked(&ui->popup_btn_plus, sx, sy, x, y)) {
         live_ui_set_kelvin(ui, camera, ui->wb_kelvin_value + 500);
         return;
       }
-      if (ui_rect_contains(&ui->popup_btn_reset, x, y) &&
-          ui_rect_contains(&ui->popup_btn_reset, sx, sy)) {
+      if (ui_rect_clicked(&ui->popup_btn_reset, sx, sy, x, y)) {
         live_ui_set_kelvin(ui, camera, 5500);
         return;
       }
@@ -2339,8 +2324,7 @@ void live_ui_handle_pointer_up(LiveUiController *ui, CameraStream *camera,
         k_opt_limit = LIVE_POPUP_MAX_OPTIONS;
       }
       for (int i = 0; i < k_opt_limit; ++i) {
-        if (ui_rect_contains(&ui->popup_opt_rects[i], x, y) &&
-            ui_rect_contains(&ui->popup_opt_rects[i], sx, sy)) {
+        if (ui_rect_clicked(&ui->popup_opt_rects[i], sx, sy, x, y)) {
           live_ui_set_kelvin(ui, camera, KELVIN_QUICK_PRESETS[i]);
           return;
         }
@@ -2351,41 +2335,34 @@ void live_ui_handle_pointer_up(LiveUiController *ui, CameraStream *camera,
         drv_opt_limit = LIVE_POPUP_MAX_OPTIONS;
       }
       for (int i = 0; i < drv_opt_limit; ++i) {
-        if (ui_rect_contains(&ui->popup_opt_rects[i], x, y) &&
-            ui_rect_contains(&ui->popup_opt_rects[i], sx, sy)) {
+        if (ui_rect_clicked(&ui->popup_opt_rects[i], sx, sy, x, y)) {
           live_ui_set_drive_index(ui, camera, i);
           return;
         }
       }
       LiveDriveMode dmode = DRIVE_PRESETS[ui->drive_mode_index].mode;
       if (dmode == LIVE_DRIVE_INTERVAL) {
-        if (ui_rect_contains(&ui->popup_btn_minus, x, y) &&
-            ui_rect_contains(&ui->popup_btn_minus, sx, sy)) {
+        if (ui_rect_clicked(&ui->popup_btn_minus, sx, sy, x, y)) {
           live_ui_set_interval_sec_index(ui, ui->interval_sec_index - 1);
           return;
         }
-        if (ui_rect_contains(&ui->popup_btn_plus, x, y) &&
-            ui_rect_contains(&ui->popup_btn_plus, sx, sy)) {
+        if (ui_rect_clicked(&ui->popup_btn_plus, sx, sy, x, y)) {
           live_ui_set_interval_sec_index(ui, ui->interval_sec_index + 1);
           return;
         }
-        if (ui_rect_contains(&ui->popup_btn_reset, x, y) &&
-            ui_rect_contains(&ui->popup_btn_reset, sx, sy)) {
+        if (ui_rect_clicked(&ui->popup_btn_reset, sx, sy, x, y)) {
           live_ui_set_interval_sec_index(ui, 3); /* Default 5s */
           return;
         }
-        if (ui_rect_contains(&ui->popup_sub_minus, x, y) &&
-            ui_rect_contains(&ui->popup_sub_minus, sx, sy)) {
+        if (ui_rect_clicked(&ui->popup_sub_minus, sx, sy, x, y)) {
           live_ui_set_interval_shots_index(ui, ui->interval_shots_index - 1);
           return;
         }
-        if (ui_rect_contains(&ui->popup_sub_plus, x, y) &&
-            ui_rect_contains(&ui->popup_sub_plus, sx, sy)) {
+        if (ui_rect_clicked(&ui->popup_sub_plus, sx, sy, x, y)) {
           live_ui_set_interval_shots_index(ui, ui->interval_shots_index + 1);
           return;
         }
-        if (ui_rect_contains(&ui->popup_sub_reset, x, y) &&
-            ui_rect_contains(&ui->popup_sub_reset, sx, sy)) {
+        if (ui_rect_clicked(&ui->popup_sub_reset, sx, sy, x, y)) {
           live_ui_set_interval_shots_index(ui, 2); /* Default 30 shots */
           return;
         }
@@ -2395,8 +2372,7 @@ void live_ui_handle_pointer_up(LiveUiController *ui, CameraStream *camera,
           sub_limit = LIVE_POPUP_MAX_SUB_OPTIONS;
         }
         for (int i = 0; i < sub_limit; ++i) {
-          if (ui_rect_contains(&ui->popup_sub_rects[i], x, y) &&
-              ui_rect_contains(&ui->popup_sub_rects[i], sx, sy)) {
+          if (ui_rect_clicked(&ui->popup_sub_rects[i], sx, sy, x, y)) {
             live_ui_set_aeb_step_index(ui, i);
             return;
           }
@@ -2408,8 +2384,7 @@ void live_ui_handle_pointer_up(LiveUiController *ui, CameraStream *camera,
         opt_limit = LIVE_POPUP_MAX_OPTIONS;
       }
       for (int i = 0; i < opt_limit; ++i) {
-        if (ui_rect_contains(&ui->popup_opt_rects[i], x, y) &&
-            ui_rect_contains(&ui->popup_opt_rects[i], sx, sy)) {
+        if (ui_rect_clicked(&ui->popup_opt_rects[i], sx, sy, x, y)) {
           if (ui->active_popup == LIVE_POPUP_SS) {
             live_ui_set_shutter_index(ui, camera, i);
           } else if (ui->active_popup == LIVE_POPUP_ISO) {
@@ -2437,8 +2412,7 @@ void live_ui_handle_pointer_up(LiveUiController *ui, CameraStream *camera,
   }
 
   /* 2. Top bar buttons */
-  if (ui_rect_contains(&ui->top_btn_play, x, y) &&
-      ui_rect_contains(&ui->top_btn_play, sx, sy)) {
+  if (ui_rect_clicked(&ui->top_btn_play, sx, sy, x, y)) {
     live_ui_cancel_active_drive(ui, camera);
     ui->active_popup = LIVE_POPUP_NONE;
     if (playback_mgr && renderer) {
@@ -2447,87 +2421,72 @@ void live_ui_handle_pointer_up(LiveUiController *ui, CameraStream *camera,
     return;
   }
 
-  if (ui_rect_contains(&ui->top_btn_af, x, y) &&
-      ui_rect_contains(&ui->top_btn_af, sx, sy)) {
+  if (ui_rect_clicked(&ui->top_btn_af, sx, sy, x, y)) {
     live_ui_trigger_af_at(ui, camera, -1.0f, -1.0f);
     return;
   }
 
-  if (ui_rect_contains(&ui->top_btn_reset, x, y) &&
-      ui_rect_contains(&ui->top_btn_reset, sx, sy)) {
+  if (ui_rect_clicked(&ui->top_btn_reset, sx, sy, x, y)) {
     live_ui_reset_all(ui, camera);
     return;
   }
 
-  if (ui_rect_contains(&ui->top_btn_quit, x, y) &&
-      ui_rect_contains(&ui->top_btn_quit, sx, sy)) {
+  if (ui_rect_clicked(&ui->top_btn_quit, sx, sy, x, y)) {
     live_ui_cancel_active_drive(ui, camera);
     ui->quit_requested = true;
     return;
   }
 
   /* 3. Right-edge Shutter Button */
-  if (ui_rect_contains(&ui->btn_shutter, x, y) &&
-      ui_rect_contains(&ui->btn_shutter, sx, sy)) {
+  if (ui_rect_clicked(&ui->btn_shutter, sx, sy, x, y)) {
     ui->active_popup = LIVE_POPUP_NONE;
     live_ui_request_shutter(ui, camera, save_queue);
     return;
   }
 
   /* 4. Left-edge HUD parameter buttons */
-  if (ui_rect_contains(&ui->hud_btn_ss, x, y) &&
-      ui_rect_contains(&ui->hud_btn_ss, sx, sy)) {
+  if (ui_rect_clicked(&ui->hud_btn_ss, sx, sy, x, y)) {
     toggle_popup(ui, LIVE_POPUP_SS);
     return;
   }
-  if (ui_rect_contains(&ui->hud_btn_iso, x, y) &&
-      ui_rect_contains(&ui->hud_btn_iso, sx, sy)) {
+  if (ui_rect_clicked(&ui->hud_btn_iso, sx, sy, x, y)) {
     toggle_popup(ui, LIVE_POPUP_ISO);
     return;
   }
-  if (ui_rect_contains(&ui->hud_btn_ev, x, y) &&
-      ui_rect_contains(&ui->hud_btn_ev, sx, sy)) {
+  if (ui_rect_clicked(&ui->hud_btn_ev, sx, sy, x, y)) {
     toggle_popup(ui, LIVE_POPUP_EV);
     return;
   }
-  if (ui_rect_contains(&ui->hud_btn_wb, x, y) &&
-      ui_rect_contains(&ui->hud_btn_wb, sx, sy)) {
+  if (ui_rect_clicked(&ui->hud_btn_wb, sx, sy, x, y)) {
     toggle_popup(ui, LIVE_POPUP_WB);
     return;
   }
-  if (ui_rect_contains(&ui->hud_btn_temp, x, y) &&
-      ui_rect_contains(&ui->hud_btn_temp, sx, sy)) {
+  if (ui_rect_clicked(&ui->hud_btn_temp, sx, sy, x, y)) {
     toggle_popup(ui, LIVE_POPUP_TEMP);
     return;
   }
-  if (ui_rect_contains(&ui->hud_btn_lock, x, y) &&
-      ui_rect_contains(&ui->hud_btn_lock, sx, sy)) {
+  if (ui_rect_clicked(&ui->hud_btn_lock, sx, sy, x, y)) {
     ui->active_popup = LIVE_POPUP_NONE;
     live_ui_toggle_awb_lock(ui, camera);
     return;
   }
-  if (ui_rect_contains(&ui->hud_btn_met, x, y) &&
-      ui_rect_contains(&ui->hud_btn_met, sx, sy)) {
+  if (ui_rect_clicked(&ui->hud_btn_met, sx, sy, x, y)) {
     toggle_popup(ui, LIVE_POPUP_MET);
     return;
   }
-  if (ui_rect_contains(&ui->hud_btn_qual, x, y) &&
-      ui_rect_contains(&ui->hud_btn_qual, sx, sy)) {
+  if (ui_rect_clicked(&ui->hud_btn_qual, sx, sy, x, y)) {
     toggle_popup(ui, LIVE_POPUP_QUAL);
     return;
   }
-  if (ui_rect_contains(&ui->hud_btn_grid, x, y) &&
-      ui_rect_contains(&ui->hud_btn_grid, sx, sy)) {
+  if (ui_rect_clicked(&ui->hud_btn_grid, sx, sy, x, y)) {
     toggle_popup(ui, LIVE_POPUP_GRID);
     return;
   }
-  if (ui_rect_contains(&ui->hud_btn_aspect, x, y) &&
-      ui_rect_contains(&ui->hud_btn_aspect, sx, sy)) {
+  if (ui_rect_clicked(&ui->hud_btn_aspect, sx, sy, x, y)) {
     toggle_popup(ui, LIVE_POPUP_ASPECT);
     return;
   }
-  if (ui_rect_contains(&ui->hud_btn_drive, x, y) &&
-      ui_rect_contains(&ui->hud_btn_drive, sx, sy)) {
+  if (ui_rect_clicked(&ui->hud_btn_drive, sx, sy, x, y)) {
     toggle_popup(ui, LIVE_POPUP_DRIVE);
     return;
   }
@@ -2558,4 +2517,34 @@ void live_ui_handle_wheel(LiveUiController *ui, CameraStream *camera,
   }
   handle_live_wheel_or_step(ui, camera, wheel_y > 0 ? 1 : -1, pointer_x,
                             pointer_y);
+}
+
+void live_ui_clear_hover(LiveUiController *ui) {
+  if (ui) {
+    ui_pointer_clear_hover(&ui->pointer);
+  }
+}
+
+bool live_ui_is_pointer_down(const LiveUiController *ui) {
+  return ui && ui->pointer.down;
+}
+
+bool live_ui_get_pointer_pos(const LiveUiController *ui, int *out_x,
+                             int *out_y) {
+  if (!ui || ui->pointer.x < 0 || ui->pointer.y < 0) {
+    return false;
+  }
+  if (out_x) {
+    *out_x = ui->pointer.x;
+  }
+  if (out_y) {
+    *out_y = ui->pointer.y;
+  }
+  return true;
+}
+
+void live_ui_set_viewport(LiveUiController *ui, const SDL_Rect *viewport) {
+  if (ui && viewport) {
+    ui->viewport_rect = *viewport;
+  }
 }

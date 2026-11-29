@@ -9,6 +9,7 @@
 #include "async_save_queue.h"
 #include "camera_stream.h"
 #include "dcf_storage.h"
+#include "text_renderer.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -130,11 +131,7 @@ typedef struct {
   size_t meta_cache_next;
 
   /* Touch & Mouse pointer state */
-  int pointer_x;
-  int pointer_y;
-  bool pointer_down;
-  int down_start_x;
-  int down_start_y;
+  UiPointerState pointer;
   int last_drag_x;
   int last_drag_y;
   bool is_dragging;
@@ -250,6 +247,12 @@ bool playback_manager_handle_pointer_up(PlaybackManager *pm,
                                         SDL_Renderer *renderer, int x, int y);
 bool playback_manager_handle_wheel(PlaybackManager *pm, SDL_Renderer *renderer,
                                    int wheel_y, int pointer_x, int pointer_y);
+
+/*
+ * Pointer state encapsulation helpers.
+ */
+void playback_manager_clear_hover(PlaybackManager *pm);
+bool playback_manager_is_pointer_down(const PlaybackManager *pm);
 
 /*
  * Per-frame update (handles Quick Review timer expiration and continuous arrow

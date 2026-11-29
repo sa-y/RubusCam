@@ -11,6 +11,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "app_log.h"
+
 #define DCF_DIR_MIN 100
 #define DCF_DIR_MAX 999
 #define DCF_FILE_MIN 1
@@ -265,17 +267,15 @@ bool dcf_storage_next_filepath(DcfStorage *dcf, char *out_path,
   uint64_t free_bytes = 0;
   if (dcf_storage_get_free_space(dcf, &free_bytes)) {
     if (free_bytes < dcf->min_free_bytes) {
-      fprintf(stderr,
-              "[エラー] ストレージの空き容量が不足しています (空き: %.1f MiB, "
-              "必要: %.1f MiB)。\n",
-              (double)free_bytes / (1024.0 * 1024.0),
-              (double)dcf->min_free_bytes / (1024.0 * 1024.0));
+      APP_LOG_ERROR("[エラー] ストレージの空き容量が不足しています (空き: %.1f "
+                    "MiB, 必要: %.1f MiB)。",
+                    (double)free_bytes / (1024.0 * 1024.0),
+                    (double)dcf->min_free_bytes / (1024.0 * 1024.0));
       return false;
     }
   } else {
-    fprintf(stderr,
-            "[警告] "
-            "ストレージ残容量の取得に失敗しました。保存処理を続行します。\n");
+    APP_LOG_WARN("[警告] "
+                 "ストレージ残容量の取得に失敗しました。保存処理を続行します。");
   }
 
   /* 2. Handle date rollover in DCF_DIR_MODE_DATE */
@@ -301,20 +301,18 @@ bool dcf_storage_next_filepath(DcfStorage *dcf, char *out_path,
     if (next_file > DCF_FILE_MAX) {
       if (dcf->mode == DCF_DIR_MODE_STANDARD) {
         if (dcf->current_dir_num >= DCF_DIR_MAX) {
-          fprintf(stderr,
-                  "[エラー] DCF ディレクトリ番号の上限 (%d) "
-                  "およびファイル番号上限 (%d) に達しました。\n",
-                  DCF_DIR_MAX, DCF_FILE_MAX);
+          APP_LOG_ERROR("[エラー] DCF ディレクトリ番号の上限 (%d) "
+                        "およびファイル番号上限 (%d) に達しました。",
+                        DCF_DIR_MAX, DCF_FILE_MAX);
           return false;
         }
         dcf->current_dir_num++;
         dcf->current_file_num = 0;
         next_file = 1;
       } else {
-        fprintf(stderr,
-                "[エラー] 本日のフォルダ (%s) 内のファイル番号上限 (%d) "
-                "に達しました。\n",
-                dcf->current_date_str, DCF_FILE_MAX);
+        APP_LOG_ERROR("[エラー] 本日のフォルダ (%s) 内のファイル番号上限 (%d) "
+                      "に達しました。",
+                      dcf->current_date_str, DCF_FILE_MAX);
         return false;
       }
     }
@@ -323,8 +321,8 @@ bool dcf_storage_next_filepath(DcfStorage *dcf, char *out_path,
     format_active_dir_path(dcf, dir_path, sizeof(dir_path));
 
     if (!ensure_directory_exists(dir_path)) {
-      fprintf(stderr, "[エラー] 保存先ディレクトリの作成に失敗しました: %s\n",
-              dir_path);
+      APP_LOG_ERROR("[エラー] 保存先ディレクトリの作成に失敗しました: %s",
+                    dir_path);
       return false;
     }
 
@@ -333,8 +331,7 @@ bool dcf_storage_next_filepath(DcfStorage *dcf, char *out_path,
                            dir_path, dcf->file_prefix, next_file);
     if (written < 0 || (size_t)written >= sizeof(candidate) ||
         (size_t)written >= out_size) {
-      fprintf(stderr,
-              "[エラー] ファイルパスバッファのサイズが不足しています。\n");
+      APP_LOG_ERROR("[エラー] ファイルパスバッファのサイズが不足しています。");
       return false;
     }
 
@@ -347,8 +344,8 @@ bool dcf_storage_next_filepath(DcfStorage *dcf, char *out_path,
     }
   }
 
-  fprintf(stderr,
-          "[エラー] 利用可能なDCFファイル番号が見つかりませんでした。\n");
+  APP_LOG_ERROR(
+      "[エラー] 利用可能なDCFファイル番号が見つかりませんでした。");
   return false;
 }
 
@@ -434,8 +431,8 @@ bool dcf_storage_set_protected(const char *filepath, bool protect) {
   }
 
   if (chmod(filepath, new_mode) != 0) {
-    fprintf(stderr, "[エラー] プロテクト属性の変更に失敗しました (%s): %s\n",
-            filepath, strerror(errno));
+    APP_LOG_ERROR("[エラー] プロテクト属性の変更に失敗しました (%s): %s",
+                  filepath, strerror(errno));
     return false;
   }
   return true;
@@ -553,13 +550,13 @@ bool dcf_storage_delete_file(DcfStorage *dcf, const char *filepath) {
   }
 
   if (dcf_storage_is_protected(filepath)) {
-    fprintf(stderr, "[警告] 保護された画像は削除できません: %s\n", filepath);
+    APP_LOG_WARN("[警告] 保護された画像は削除できません: %s", filepath);
     return false;
   }
 
   if (unlink(filepath) != 0) {
-    fprintf(stderr, "[エラー] ファイルの削除に失敗しました (%s): %s\n",
-            filepath, strerror(errno));
+    APP_LOG_ERROR("[エラー] ファイルの削除に失敗しました (%s): %s",
+                  filepath, strerror(errno));
     return false;
   }
 

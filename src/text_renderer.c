@@ -4,16 +4,22 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "app_log.h"
+
 static TTF_Font *g_font = NULL;
 static int g_font_size = 18;
+static bool g_ttf_owned = false;
 
 // LRU cache for general text & UI button textures to avoid per-frame
 // TTF_RenderUTF8_Blended + SDL_CreateTextureFromSurface overhead
 #define TEXT_CACHE_CAPACITY 96
+#define TEXT_CACHE_TEXT_MAX 512
 
 typedef struct TextCacheEntry {
   bool in_use;
-  char text[192];
+  uint64_t hash;
+  size_t len;
+  char text[TEXT_CACHE_TEXT_MAX];
   SDL_Color color;
   SDL_Texture *texture;
   int w;
@@ -24,6 +30,15 @@ typedef struct TextCacheEntry {
 static TextCacheEntry g_text_cache[TEXT_CACHE_CAPACITY];
 static uint32_t g_text_cache_clock = 0;
 
+static uint64_t fnv1a_hash(const char *s, size_t len) {
+  uint64_t h = 14695981039346656037ULL;
+  for (size_t i = 0; i < len; ++i) {
+    h ^= (uint8_t)s[i];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
 static void clear_text_cache(void) {
   for (int i = 0; i < TEXT_CACHE_CAPACITY; ++i) {
     if (g_text_cache[i].texture) {
@@ -31,6 +46,8 @@ static void clear_text_cache(void) {
       g_text_cache[i].texture = NULL;
     }
     g_text_cache[i].in_use = false;
+    g_text_cache[i].hash = 0;
+    g_text_cache[i].len = 0;
   }
 }
 
@@ -47,10 +64,10 @@ static const char *DEFAULT_FONT_PATHS[] = {
 bool text_renderer_init(const char *font_path, int font_size) {
   if (!TTF_WasInit()) {
     if (TTF_Init() < 0) {
-      fprintf(stderr, "[エラー] TTF_Init() に失敗しました: %s\n",
-              TTF_GetError());
+      APP_LOG_ERROR("[エラー] TTF_Init() に失敗しました: %s", TTF_GetError());
       return false;
     }
+    g_ttf_owned = true;
   }
 
   if (font_size > 0) {
@@ -61,29 +78,32 @@ bool text_renderer_init(const char *font_path, int font_size) {
   if (font_path && font_path[0] != '\0') {
     g_font = TTF_OpenFont(font_path, g_font_size);
     if (g_font) {
-      printf("[-] TrueType フォントを読み込みました: %s (サイズ: %d)\n",
-             font_path, g_font_size);
+      APP_LOG_INFO("[-] TrueType フォントを読み込みました: %s (サイズ: %d)",
+                   font_path, g_font_size);
       return true;
     }
-    fprintf(stderr, "[警告] 指定フォント '%s' の読み込みに失敗しました: %s\n",
-            font_path, TTF_GetError());
+    APP_LOG_WARN("[警告] 指定フォント '%s' の読み込みに失敗しました: %s",
+                 font_path, TTF_GetError());
   }
 
   // 2. Search known system and local font paths
   for (int i = 0; DEFAULT_FONT_PATHS[i] != NULL; ++i) {
     g_font = TTF_OpenFont(DEFAULT_FONT_PATHS[i], g_font_size);
     if (g_font) {
-      printf("[-] システム TrueType フォントを自動検出・読み込みました: %s "
-             "(サイズ: %d)\n",
-             DEFAULT_FONT_PATHS[i], g_font_size);
+      APP_LOG_INFO("[-] システム TrueType フォントを自動検出・読み込みました: "
+                   "%s (サイズ: %d)",
+                   DEFAULT_FONT_PATHS[i], g_font_size);
       return true;
     }
   }
 
-  fprintf(stderr,
-          "[エラー] 利用可能な TrueType フォントが見つかりませんでした。\n");
-  fprintf(stderr, "        'sudo apt install fonts-dejavu-core' "
-                  "などでフォントをインストールしてください。\n");
+  APP_LOG_ERROR(
+      "[エラー] 利用可能な TrueType フォントが見つかりませんでした。"
+      " 'sudo apt install fonts-dejavu-core' などでフォントをインストールしてください。");
+  if (g_ttf_owned) {
+    TTF_Quit();
+    g_ttf_owned = false;
+  }
   return false;
 }
 
@@ -93,6 +113,10 @@ void text_renderer_destroy(void) {
   if (g_font) {
     TTF_CloseFont(g_font);
     g_font = NULL;
+  }
+  if (g_ttf_owned) {
+    TTF_Quit();
+    g_ttf_owned = false;
   }
 }
 
@@ -186,14 +210,16 @@ void text_renderer_draw_text(SDL_Renderer *renderer, const char *text, int x,
 
   size_t text_len = strlen(text);
   if (text_len < sizeof(g_text_cache[0].text)) {
+    uint64_t text_hash = fnv1a_hash(text, text_len);
     g_text_cache_clock++;
 
     /* 1. Lookup in LRU texture cache */
     for (int i = 0; i < TEXT_CACHE_CAPACITY; ++i) {
       TextCacheEntry *e = &g_text_cache[i];
-      if (e->in_use && e->texture && e->color.r == color.r &&
+      if (e->in_use && e->texture && e->len == text_len &&
+          e->hash == text_hash && e->color.r == color.r &&
           e->color.g == color.g && e->color.b == color.b &&
-          e->color.a == color.a && strcmp(e->text, text) == 0) {
+          e->color.a == color.a && memcmp(e->text, text, text_len) == 0) {
         e->last_used_tick = g_text_cache_clock;
         SDL_Rect dst = {x, y, e->w, e->h};
         SDL_RenderCopy(renderer, e->texture, NULL, &dst);
@@ -239,7 +265,9 @@ void text_renderer_draw_text(SDL_Renderer *renderer, const char *text, int x,
         SDL_DestroyTexture(e->texture);
       }
       e->in_use = true;
-      snprintf(e->text, sizeof(e->text), "%s", text);
+      e->hash = text_hash;
+      e->len = text_len;
+      memcpy(e->text, text, text_len + 1);
       e->color = color;
       e->texture = tex;
       e->w = w;

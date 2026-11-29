@@ -10,6 +10,7 @@
 #include <SDL2/SDL_image.h>
 #include <SDL2/SDL_ttf.h>
 
+#include "app_log.h"
 #include "async_save_queue.h"
 #include "camera_stream.h"
 #include "dcf_storage.h"
@@ -20,17 +21,35 @@
 
 static volatile sig_atomic_t g_running = 1;
 
+typedef struct CursorState {
+  bool visible;
+  uint32_t last_move_ms;
+} CursorState;
+
 static void signal_handler(int signum) {
   (void)signum;
   g_running = 0;
 }
 
-static void show_mouse_cursor(LiveUiController *live_ui, uint32_t now_ms) {
-  if (!live_ui->cursor_visible) {
-    SDL_ShowCursor(SDL_ENABLE);
-    live_ui->cursor_visible = true;
+static void show_mouse_cursor(CursorState *cursor, uint32_t now_ms) {
+  if (!cursor) {
+    return;
   }
-  live_ui->last_mouse_move_ms = now_ms;
+  if (!cursor->visible) {
+    SDL_ShowCursor(SDL_ENABLE);
+    cursor->visible = true;
+  }
+  cursor->last_move_ms = now_ms;
+}
+
+static void hide_mouse_cursor(CursorState *cursor) {
+  if (!cursor) {
+    return;
+  }
+  if (cursor->visible) {
+    SDL_ShowCursor(SDL_DISABLE);
+    cursor->visible = false;
+  }
 }
 
 /*
@@ -103,7 +122,7 @@ static void dispatch_pointer_up(LiveUiController *live_ui,
 
 static void process_sdl_event(const SDL_Event *event, uint32_t frame_start,
                               int cur_win_w, int cur_win_h,
-                              LiveUiController *live_ui,
+                              CursorState *cursor, LiveUiController *live_ui,
                               PlaybackManager *playback_mgr,
                               CameraStream *camera, AsyncSaveQueue *save_queue,
                               SDL_Renderer *renderer) {
@@ -133,7 +152,7 @@ static void process_sdl_event(const SDL_Event *event, uint32_t frame_start,
     if (event->button.which == SDL_TOUCH_MOUSEID) {
       return; /* Handled via SDL_FINGERDOWN to avoid duplicate events */
     }
-    show_mouse_cursor(live_ui, frame_start);
+    show_mouse_cursor(cursor, frame_start);
     dispatch_pointer_down(live_ui, playback_mgr, camera, save_queue, renderer,
                           event->button.x, event->button.y,
                           event->button.button);
@@ -143,7 +162,7 @@ static void process_sdl_event(const SDL_Event *event, uint32_t frame_start,
     if (event->motion.which == SDL_TOUCH_MOUSEID) {
       return;
     }
-    show_mouse_cursor(live_ui, frame_start);
+    show_mouse_cursor(cursor, frame_start);
     dispatch_pointer_move(live_ui, playback_mgr, renderer, event->motion.x,
                           event->motion.y);
     break;
@@ -152,7 +171,9 @@ static void process_sdl_event(const SDL_Event *event, uint32_t frame_start,
     if (event->button.which == SDL_TOUCH_MOUSEID) {
       return;
     }
-    live_ui->last_mouse_move_ms = frame_start;
+    if (cursor) {
+      cursor->last_move_ms = frame_start;
+    }
     if (event->button.button == SDL_BUTTON_LEFT) {
       dispatch_pointer_up(live_ui, playback_mgr, camera, save_queue, renderer,
                           event->button.x, event->button.y);
@@ -163,13 +184,14 @@ static void process_sdl_event(const SDL_Event *event, uint32_t frame_start,
     if (event->wheel.which == SDL_TOUCH_MOUSEID || event->wheel.y == 0) {
       return;
     }
-    show_mouse_cursor(live_ui, frame_start);
+    show_mouse_cursor(cursor, frame_start);
     int wy = event->wheel.y;
     if (event->wheel.direction == SDL_MOUSEWHEEL_FLIPPED) {
       wy = -wy;
     }
-    int mx = live_ui->pointer_x >= 0 ? live_ui->pointer_x : (cur_win_w / 2);
-    int my = live_ui->pointer_y >= 0 ? live_ui->pointer_y : (cur_win_h / 2);
+    int mx = cur_win_w / 2;
+    int my = cur_win_h / 2;
+    live_ui_get_pointer_pos(live_ui, &mx, &my);
     if (playback_manager_get_mode(playback_mgr) != APP_MODE_LIVE) {
       playback_manager_handle_wheel(playback_mgr, renderer, wy, mx, my);
     } else {
@@ -179,10 +201,7 @@ static void process_sdl_event(const SDL_Event *event, uint32_t frame_start,
   }
 
   case SDL_FINGERDOWN: {
-    if (live_ui->cursor_visible) {
-      SDL_ShowCursor(SDL_DISABLE);
-      live_ui->cursor_visible = false;
-    }
+    hide_mouse_cursor(cursor);
     int tx = (int)(event->tfinger.x * (float)cur_win_w);
     int ty = (int)(event->tfinger.y * (float)cur_win_h);
     dispatch_pointer_down(live_ui, playback_mgr, camera, save_queue, renderer,
@@ -204,10 +223,8 @@ static void process_sdl_event(const SDL_Event *event, uint32_t frame_start,
                         ty);
     /* Clear hover state after touch release so touch buttons don't stay
      * hovered */
-    live_ui->pointer_x = -1;
-    live_ui->pointer_y = -1;
-    playback_mgr->pointer_x = -1;
-    playback_mgr->pointer_y = -1;
+    live_ui_clear_hover(live_ui);
+    playback_manager_clear_hover(playback_mgr);
     break;
   }
 
@@ -238,6 +255,7 @@ int main(int argc, char *argv[]) {
   LiveUiController live_ui;
   memset(&live_ui, 0, sizeof(live_ui));
   bool live_ui_inited = false;
+  CursorState cursor = {false, 0};
 
   SDL_LogPriority log_priority = SDL_LOG_PRIORITY_INFO;
   DcfDirMode dcf_mode = DCF_DIR_MODE_STANDARD;
@@ -256,23 +274,23 @@ int main(int argc, char *argv[]) {
 
   // 1. Initialize SDL2, SDL2_image & SDL2_ttf
   if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) < 0) {
-    SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "%s: %d: SDL_Init() fail : %s",
-                 __FILE__, __LINE__, SDL_GetError());
+    APP_LOG_ERROR("%s: %d: SDL_Init() fail : %s", __FILE__, __LINE__,
+                  SDL_GetError());
     return 1;
   }
   sdl_inited = true;
 
   if ((IMG_Init(IMG_INIT_JPG) & IMG_INIT_JPG) != IMG_INIT_JPG) {
-    SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "%s: %d: IMG_Init() fail : %s",
-                 __FILE__, __LINE__, IMG_GetError());
+    APP_LOG_ERROR("%s: %d: IMG_Init() fail : %s", __FILE__, __LINE__,
+                  IMG_GetError());
     exit_code = 2;
     goto cleanup;
   }
   img_inited = true;
 
   if (TTF_Init() < 0) {
-    SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "%s: %d: TTF_Init() fail : %s",
-                 __FILE__, __LINE__, TTF_GetError());
+    APP_LOG_ERROR("%s: %d: TTF_Init() fail : %s", __FILE__, __LINE__,
+                  TTF_GetError());
     exit_code = 3;
     goto cleanup;
   }
@@ -284,10 +302,10 @@ int main(int argc, char *argv[]) {
   dcf_storage_init(&dcf_storage, "DCIM", dcf_mode);
   uint64_t free_bytes = 0;
   if (dcf_storage_get_free_space(&dcf_storage, &free_bytes)) {
-    printf("[-] 保存先ストレージ空き容量: %.1f MiB (DCFモード: %s)\n",
-           (double)free_bytes / (1024.0 * 1024.0),
-           dcf_mode == DCF_DIR_MODE_STANDARD ? "DCIM/NNNRUBUS"
-                                             : "DCIM/YYYYMMDD");
+    APP_LOG_INFO("[-] 保存先ストレージ空き容量: %.1f MiB (DCFモード: %s)",
+                 (double)free_bytes / (1024.0 * 1024.0),
+                 dcf_mode == DCF_DIR_MODE_STANDARD ? "DCIM/NNNRUBUS"
+                                                   : "DCIM/YYYYMMDD");
   }
 
   const int screen_width = 800;
@@ -298,9 +316,8 @@ int main(int argc, char *argv[]) {
                             SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE |
                                 SDL_WINDOW_ALLOW_HIGHDPI);
   if (!window) {
-    SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
-                 "%s: %d: SDL_CreateWindow() fail : %s", __FILE__, __LINE__,
-                 SDL_GetError());
+    APP_LOG_ERROR("%s: %d: SDL_CreateWindow() fail : %s", __FILE__, __LINE__,
+                  SDL_GetError());
     exit_code = 4;
     goto cleanup;
   }
@@ -308,19 +325,17 @@ int main(int argc, char *argv[]) {
   int cur_win_w = screen_width;
   int cur_win_h = screen_height;
   SDL_GetWindowSize(window, &cur_win_w, &cur_win_h);
-  SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "%s: %d: Window Size : (%d, %d)",
-              __FILE__, __LINE__, cur_win_w, cur_win_h);
+  APP_LOG_INFO("%s: %d: Window Size : (%d, %d)", __FILE__, __LINE__, cur_win_w,
+               cur_win_h);
 
   // Attempt hardware accelerated renderer with VSync, fallback to default if
   // failed
   renderer = SDL_CreateRenderer(
       window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
   if (!renderer) {
-    SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                "%s: %d: SDL_CreateRenderer() fail : %s", __FILE__, __LINE__,
-                SDL_GetError());
-    SDL_LogWarn(
-        SDL_LOG_CATEGORY_APPLICATION,
+    APP_LOG_WARN("%s: %d: SDL_CreateRenderer() fail : %s", __FILE__, __LINE__,
+                 SDL_GetError());
+    APP_LOG_WARN(
         "%s: %d: "
         "ハードウェアアクセラレータ作成失敗、デフォルトレンダラーを使用します",
         __FILE__, __LINE__);
@@ -328,9 +343,8 @@ int main(int argc, char *argv[]) {
   }
 
   if (!renderer) {
-    SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
-                 "%s: %d: レンダラーの作成に失敗しました : %s", __FILE__,
-                 __LINE__, SDL_GetError());
+    APP_LOG_ERROR("%s: %d: レンダラーの作成に失敗しました : %s", __FILE__,
+                  __LINE__, SDL_GetError());
     exit_code = 5;
     goto cleanup;
   }
@@ -339,38 +353,40 @@ int main(int argc, char *argv[]) {
   float render_scale_y = 1.0f;
   sync_window_dpi_scale(window, renderer, &cur_win_w, &cur_win_h,
                         &render_scale_x, &render_scale_y);
-  SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-              "%s: %d: Logical Size: (%d, %d), DPI Scale: (%.2f, %.2f)",
-              __FILE__, __LINE__, cur_win_w, cur_win_h, render_scale_x,
-              render_scale_y);
+  APP_LOG_INFO("%s: %d: Logical Size: (%d, %d), DPI Scale: (%.2f, %.2f)",
+               __FILE__, __LINE__, cur_win_w, cur_win_h, render_scale_x,
+               render_scale_y);
 
   // Initialize text renderer using SDL2_ttf
-  text_renderer_init(NULL, 16);
+  if (!text_renderer_init(NULL, 16)) {
+    APP_LOG_ERROR("%s: %d: テキストレンダラーの初期化に失敗しました。",
+                  __FILE__, __LINE__);
+    exit_code = 10;
+    goto cleanup;
+  }
 
   // Hide mouse cursor (convenient for console environments)
   SDL_ShowCursor(SDL_DISABLE);
 
-  SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-              "%s: %d: SDL2 / SDL2_image /SDL2_ttf を初期化しました。",
-              __FILE__, __LINE__);
+  APP_LOG_INFO("%s: %d: SDL2 / SDL2_image /SDL2_ttf を初期化しました。",
+               __FILE__, __LINE__);
 
   // 2. Initialize CameraStream (libcamera via C wrapper)
   camera = camera_stream_create();
   if (!camera) {
-    fprintf(stderr,
-            "[エラー] CameraStream オブジェクトの作成に失敗しました。\n");
+    APP_LOG_ERROR("[エラー] CameraStream オブジェクトの作成に失敗しました。");
     exit_code = 6;
     goto cleanup;
   }
 
   if (!camera_stream_init(camera, cur_win_w, cur_win_h)) {
-    fprintf(stderr, "[エラー] カメラの初期化に失敗しました。\n");
+    APP_LOG_ERROR("[エラー] カメラの初期化に失敗しました。");
     exit_code = 7;
     goto cleanup;
   }
 
   if (!camera_stream_start(camera)) {
-    fprintf(stderr, "[エラー] カメラの起動に失敗しました。\n");
+    APP_LOG_ERROR("[エラー] カメラの起動に失敗しました。");
     exit_code = 8;
     goto cleanup;
   }
@@ -380,7 +396,7 @@ int main(int argc, char *argv[]) {
   size_t frame_size = camera_stream_get_frame_size(camera);
   frame_buffer = (uint8_t *)malloc(frame_size);
   if (!frame_buffer) {
-    fprintf(stderr, "[エラー] フレームバッファのメモリ確保に失敗しました。\n");
+    APP_LOG_ERROR("[エラー] フレームバッファのメモリ確保に失敗しました。");
     exit_code = 9;
     goto cleanup;
   }
@@ -396,9 +412,8 @@ int main(int argc, char *argv[]) {
   camera_texture = SDL_CreateTexture(
       renderer, sdl_format, SDL_TEXTUREACCESS_STREAMING, cam_width, cam_height);
   if (!camera_texture) {
-    fprintf(stderr,
-            "[エラー] カメラストリーミングテクスチャの作成に失敗しました: %s\n",
-            SDL_GetError());
+    APP_LOG_ERROR("[エラー] カメラストリーミングテクスチャの作成に失敗しました: %s",
+                  SDL_GetError());
     exit_code = 1;
     goto cleanup;
   }
@@ -411,8 +426,8 @@ int main(int argc, char *argv[]) {
 
   // Initialize background async JPEG + Exif save queue
   if (!async_save_queue_init(&save_queue)) {
-    fprintf(stderr, "[警告] 非同期保存キューの初期化に失敗しました "
-                    "(同期保存で動作します)。\n");
+    APP_LOG_WARN("[警告] 非同期保存キューの初期化に失敗しました "
+                 "(同期保存で動作します)。");
   }
 
   // Initialize Playback & Media Gallery manager
@@ -433,16 +448,15 @@ int main(int argc, char *argv[]) {
     // Process SDL events (Keyboard, Mouse, Mouse Wheel, and Touch Finger)
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
-      process_sdl_event(&event, frame_start, cur_win_w, cur_win_h, &live_ui,
-                        &playback_mgr, camera, &save_queue, renderer);
+      process_sdl_event(&event, frame_start, cur_win_w, cur_win_h, &cursor,
+                        &live_ui, &playback_mgr, camera, &save_queue, renderer);
     }
 
     /* Auto-hide mouse cursor after 3 seconds of inactivity */
-    if (live_ui.cursor_visible && !live_ui.pointer_down &&
-        !playback_mgr.pointer_down &&
-        SDL_TICKS_PASSED(frame_start, live_ui.last_mouse_move_ms + 3000U)) {
-      SDL_ShowCursor(SDL_DISABLE);
-      live_ui.cursor_visible = false;
+    if (cursor.visible && !live_ui_is_pointer_down(&live_ui) &&
+        !playback_manager_is_pointer_down(&playback_mgr) &&
+        SDL_TICKS_PASSED(frame_start, cursor.last_move_ms + 3000U)) {
+      hide_mouse_cursor(&cursor);
     }
 
     // Update active drive modes (self-timer, burst, interval, AEB)
@@ -512,13 +526,15 @@ int main(int argc, char *argv[]) {
 
       // 5. Render camera frame with aspect-ratio preserving viewport
       SDL_Rect win_bounds = {0, 0, cur_win_w, cur_win_h};
+      SDL_Rect viewport_rect;
       ui_calc_aspect_fit_rect(cam_width, cam_height, &win_bounds,
-                              &live_ui.viewport_rect);
+                              &viewport_rect);
+      live_ui_set_viewport(&live_ui, &viewport_rect);
 
       SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
       SDL_RenderClear(renderer);
 
-      SDL_RenderCopy(renderer, camera_texture, NULL, &live_ui.viewport_rect);
+      SDL_RenderCopy(renderer, camera_texture, NULL, &viewport_rect);
 
       // 6. Draw interactive touch/mouse Live UI, HUD
       // buttons, and popups
@@ -545,12 +561,10 @@ int main(int argc, char *argv[]) {
 
 cleanup:
   // 9. Cleanup resources
-  SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "%s: %d: 終了処理を実行中...",
-              __FILE__, __LINE__);
+  APP_LOG_INFO("%s: %d: 終了処理を実行中...", __FILE__, __LINE__);
   if (async_save_queue_get_pending_count(&save_queue) > 0) {
-    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                "%s: %d: バックグラウンド保存キューの完了を待機中...", __FILE__,
-                __LINE__);
+    APP_LOG_INFO("%s: %d: バックグラウンド保存キューの完了を待機中...",
+                 __FILE__, __LINE__);
     async_save_queue_wait_idle(&save_queue);
   }
   async_save_queue_destroy(&save_queue);
@@ -587,8 +601,7 @@ cleanup:
     SDL_Quit();
   }
 
-  SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-              "%s: %d: アプリケーションを終了します。", __FILE__, __LINE__);
+  APP_LOG_INFO("%s: %d: アプリケーションを終了します。", __FILE__, __LINE__);
 
   return exit_code;
 }

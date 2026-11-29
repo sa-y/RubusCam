@@ -92,6 +92,55 @@ static inline bool ui_rect_contains(const SDL_Rect *rect, int px, int py) {
          px < (rect->x + rect->w) && py >= rect->y && py < (rect->y + rect->h);
 }
 
+/*
+ * Shared touch/mouse pointer tracking state for UI controllers.
+ */
+typedef struct UiPointerState {
+  int x;
+  int y;
+  int down_x;
+  int down_y;
+  bool down;
+} UiPointerState;
+
+/*
+ * Return true if both press-start (start_x, start_y) and release (x, y)
+ * occurred inside rect.
+ */
+static inline bool ui_rect_clicked(const SDL_Rect *rect, int start_x,
+                                   int start_y, int x, int y) {
+  return ui_rect_contains(rect, x, y) &&
+         ui_rect_contains(rect, start_x, start_y);
+}
+
+/*
+ * Return true if the current pointer position hovers over rect.
+ */
+static inline bool ui_pointer_hovered(const UiPointerState *pt,
+                                      const SDL_Rect *rect) {
+  return pt && ui_rect_contains(rect, pt->x, pt->y);
+}
+
+/*
+ * Return true if pointer is pressed and both press-start and current position
+ * remain inside rect.
+ */
+static inline bool ui_pointer_pressed(const UiPointerState *pt,
+                                      const SDL_Rect *rect) {
+  return pt && pt->down &&
+         ui_rect_clicked(rect, pt->down_x, pt->down_y, pt->x, pt->y);
+}
+
+/*
+ * Clear hover coordinates (e.g. after touch finger release).
+ */
+static inline void ui_pointer_clear_hover(UiPointerState *pt) {
+  if (pt) {
+    pt->x = -1;
+    pt->y = -1;
+  }
+}
+
 #ifdef __cplusplus
 }
 #endif

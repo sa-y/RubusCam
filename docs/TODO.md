@@ -267,18 +267,18 @@ SDL2 / SDL2_ttf への移行およびフォントテクスチャキャッシュ�
 
 ### 5.3 重複コード・カプセル化・共通基盤の改善
 
-- [ ] **クリック・ホバー・押下判定の大量重複の共通化** `[優先度: 中]`
+- [x] **クリック・ホバー・押下判定の大量重複の共通化** `[優先度: 中]` *(対応完了)*
   - `ui_rect_contains(&rect, x, y) && ui_rect_contains(&rect, start_x, start_y)` の 50 箇所以上の重複、および `live_btn_hovered/pressed` と `is_btn_hovered/pressed` の二重定義を解消する。
   - `UiPointerState` と `ui_rect_clicked(rect, start_x, start_y, x, y)` / `ui_btn_hovered` / `ui_btn_pressed` を共通ヘッダにまとめる (`include/text_renderer.h`, `src/live_ui.c`, `src/playback_manager.c`)。
-- [ ] **カプセル化違反の解消（内部フィールド直接アクセスの排除）** `[優先度: 中]`
+- [x] **カプセル化違反の解消（内部フィールド直接アクセスの排除）** `[優先度: 中]` *(対応完了)*
   - `main.c` から `LiveUiController` / `PlaybackManager` の内部フィールド（`cursor_visible`, `last_mouse_move_ms`, `pointer_x/y`, `pointer_down`, `viewport_rect`）を直接書き換えている箇所を、`live_ui_clear_hover()` / `live_ui_set_viewport()` 等の専用 API 経由へ変更する (`src/main.c`, `include/live_ui.h`, `include/playback_manager.h`)。
-- [ ] **ログ出力方式の統一** `[優先度: 中]`
+- [x] **ログ出力方式の統一** `[優先度: 中]` *(対応完了)*
   - `SDL_Log*` / `printf` / `fprintf(stderr)` / `std::cout` / `std::cerr` が混在して `--debug` / `--verbose` の `SDL_LogPriority` 制御が機能していないため、共通ログマクロまたは `SDL_Log*`（C++ 側は薄いラッパ）に統一する (`src/main.c` および全ソース)。
-- [ ] **`src/camera_stream.cpp` の細かい重複・マジックナンバー・`const_cast` 解消** `[優先度: 中]`
+- [x] **`src/camera_stream.cpp` の細かい重複・マジックナンバー・`const_cast` 解消** `[優先度: 中]` *(対応完了)*
   - 5 つのコントロールの CAS デクリメントループを `decrementIfPositive(std::atomic<int> &)` ヘルパーへ抽出する。
   - リクエストリング数に由来するマジックナンバー `4`（9 箇所）を `constexpr int kViewfinderBufferCount = 4;` に定数化する。
   - `camera_stream_get_frame_sequence()` の `const_cast` を解消するため、`m_frameSequence` を `std::atomic<uint64_t>` または `m_frameMutex` を `mutable` にする (`src/camera_stream.cpp`)。
-- [ ] **`src/text_renderer.c` のキャッシュ仕様・初期化管理の改善** `[優先度: 中]`
+- [x] **`src/text_renderer.c` のキャッシュ仕様・初期化管理の改善** `[優先度: 中]` *(対応完了)*
   - `TextCacheEntry.text`（192 バイト上限）を超える長文メタデータ（`line1[640]`, `footer[640]`, `toast_message[320]` 等）が毎フレームキャッシュミスする問題を、バッファ拡張またはハッシュキー比較導入で改善する。
   - `main.c` と `text_renderer.c` の `TTF_Init()` 重複責務を整理し、`main.c` 側で `text_renderer_init()` の戻り値をチェックする (`src/text_renderer.c`, `src/main.c`)。
 

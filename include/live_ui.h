@@ -9,6 +9,7 @@
 #include "async_save_queue.h"
 #include "camera_stream.h"
 #include "playback_manager.h"
+#include "text_renderer.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -129,14 +130,8 @@ typedef struct LiveUiController {
   /* Application quit requested via UI Quit button */
   bool quit_requested;
 
-  /* Pointer & cursor state */
-  int pointer_x;
-  int pointer_y;
-  bool pointer_down;
-  int down_x;
-  int down_y;
-  bool cursor_visible;
-  uint32_t last_mouse_move_ms;
+  /* Pointer state */
+  UiPointerState pointer;
 
   /* Touch AF target reticle state */
   bool af_box_visible;
@@ -266,6 +261,15 @@ void live_ui_handle_pointer_up(LiveUiController *ui, CameraStream *camera,
                                SDL_Renderer *renderer, int x, int y);
 void live_ui_handle_wheel(LiveUiController *ui, CameraStream *camera,
                           int wheel_y, int pointer_x, int pointer_y);
+
+/*
+ * Pointer & viewport encapsulation helpers.
+ */
+void live_ui_clear_hover(LiveUiController *ui);
+bool live_ui_is_pointer_down(const LiveUiController *ui);
+bool live_ui_get_pointer_pos(const LiveUiController *ui, int *out_x,
+                             int *out_y);
+void live_ui_set_viewport(LiveUiController *ui, const SDL_Rect *viewport);
 
 #ifdef __cplusplus
 }
