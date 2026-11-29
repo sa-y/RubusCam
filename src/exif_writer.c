@@ -8,13 +8,7 @@
 #include <time.h>
 #include <unistd.h>
 
-/* TIFF Data Types */
-#define TIFF_TYPE_ASCII 2
-#define TIFF_TYPE_SHORT 3
-#define TIFF_TYPE_LONG 4
-#define TIFF_TYPE_RATIONAL 5
-#define TIFF_TYPE_UNDEFINED 7
-#define TIFF_TYPE_SRATIONAL 10
+/* TIFF Data Types are defined as EXIF_TIFF_TYPE_* in exif_writer.h */
 
 static void write_le16(uint8_t *p, uint16_t v) {
   p[0] = (uint8_t)(v & 0xFFU);
@@ -53,6 +47,100 @@ static bool contains_substr_ci(const char *haystack, const char *needle) {
     }
   }
   return false;
+}
+
+void exif_apply_exposure_status(ExifMetadata *meta,
+                                const CameraExposureStatus *exp_status) {
+  if (!meta || !exp_status) {
+    return;
+  }
+
+  meta->exposure_us = exp_status->actual_exposure_us > 0
+                          ? exp_status->actual_exposure_us
+                          : exp_status->shutter_us_setting;
+  if (exp_status->iso_setting > 0) {
+    meta->iso_value = exp_status->iso_setting;
+  } else {
+    int actual_iso = (int)(exp_status->actual_analogue_gain * 100.0f + 0.5f);
+    meta->iso_value = actual_iso >= 100 ? actual_iso : 100;
+  }
+  meta->ev_bias = exp_status->ev_compensation;
+  meta->exp_mode =
+      (exp_status->iso_setting > 0 || exp_status->shutter_us_setting > 0)
+          ? EXIF_EXP_MODE_MANUAL
+          : EXIF_EXP_MODE_AUTO;
+
+  switch (exp_status->metering_mode) {
+  case CAMERA_METERING_CENTRE_WEIGHTED:
+    meta->metering_mode = EXIF_METERING_CENTER_WEIGHTED;
+    break;
+  case CAMERA_METERING_SPOT:
+    meta->metering_mode = EXIF_METERING_SPOT;
+    break;
+  case CAMERA_METERING_MATRIX:
+  default:
+    meta->metering_mode = EXIF_METERING_PATTERN;
+    break;
+  }
+
+  if (exp_status->awb_locked || exp_status->wb_mode != CAMERA_WB_MODE_AUTO) {
+    meta->wb_mode = EXIF_WB_MANUAL;
+  } else {
+    meta->wb_mode = EXIF_WB_AUTO;
+  }
+
+  switch (exp_status->wb_mode) {
+  case CAMERA_WB_MODE_DAYLIGHT:
+    meta->light_source = EXIF_LIGHT_SOURCE_DAYLIGHT;
+    break;
+  case CAMERA_WB_MODE_FLUORESCENT:
+    meta->light_source = EXIF_LIGHT_SOURCE_FLUORESCENT;
+    break;
+  case CAMERA_WB_MODE_TUNGSTEN:
+    meta->light_source = EXIF_LIGHT_SOURCE_TUNGSTEN;
+    break;
+  case CAMERA_WB_MODE_CLOUDY:
+    meta->light_source = EXIF_LIGHT_SOURCE_CLOUDY;
+    break;
+  case CAMERA_WB_MODE_SHADE:
+    meta->light_source = EXIF_LIGHT_SOURCE_SHADE;
+    break;
+  case CAMERA_WB_MODE_KELVIN:
+    meta->light_source = EXIF_LIGHT_SOURCE_OTHER;
+    break;
+  case CAMERA_WB_MODE_AUTO:
+  default:
+    meta->light_source = EXIF_LIGHT_SOURCE_UNKNOWN;
+    break;
+  }
+}
+
+const char *exif_metering_mode_label(uint16_t metering_mode) {
+  switch (metering_mode) {
+  case EXIF_METERING_CENTER_WEIGHTED:
+    return "Center";
+  case EXIF_METERING_SPOT:
+    return "Spot";
+  default:
+    return "Matrix";
+  }
+}
+
+const char *exif_wb_label(uint16_t wb_mode, uint16_t light_source) {
+  switch (light_source) {
+  case EXIF_LIGHT_SOURCE_DAYLIGHT:
+    return "Daylight";
+  case EXIF_LIGHT_SOURCE_FLUORESCENT:
+    return "Fluoresc";
+  case EXIF_LIGHT_SOURCE_TUNGSTEN:
+    return "Tungsten";
+  case EXIF_LIGHT_SOURCE_CLOUDY:
+    return "Cloudy";
+  case EXIF_LIGHT_SOURCE_SHADE:
+    return "Shade";
+  default:
+    return (wb_mode == EXIF_WB_MANUAL) ? "Manual" : "Auto";
+  }
 }
 
 void exif_metadata_init(ExifMetadata *meta, const char *camera_model, int width,
@@ -98,69 +186,13 @@ void exif_metadata_init(ExifMetadata *meta, const char *camera_model, int width,
     meta->focal_length_mm = 4.74f;
   }
 
-  meta->metering_mode = 5; /* 5 = Pattern / Matrix */
-  meta->light_source = 0;  /* 0 = Unknown / Auto */
-  meta->wb_mode = 0;       /* Auto White Balance */
-  meta->exp_mode = 0;      /* Auto Exposure */
+  meta->metering_mode = EXIF_METERING_PATTERN;
+  meta->light_source = EXIF_LIGHT_SOURCE_UNKNOWN;
+  meta->wb_mode = EXIF_WB_AUTO;
+  meta->exp_mode = EXIF_EXP_MODE_AUTO;
 
   if (exp_status) {
-    meta->exposure_us = exp_status->actual_exposure_us > 0
-                            ? exp_status->actual_exposure_us
-                            : exp_status->shutter_us_setting;
-    if (exp_status->iso_setting > 0) {
-      meta->iso_value = exp_status->iso_setting;
-    } else {
-      int actual_iso = (int)(exp_status->actual_analogue_gain * 100.0f + 0.5f);
-      meta->iso_value = actual_iso >= 100 ? actual_iso : 100;
-    }
-    meta->ev_bias = exp_status->ev_compensation;
-    if (exp_status->iso_setting > 0 || exp_status->shutter_us_setting > 0) {
-      meta->exp_mode = 1; /* Manual Exposure */
-    }
-
-    switch (exp_status->metering_mode) {
-    case CAMERA_METERING_CENTRE_WEIGHTED:
-      meta->metering_mode = 2; /* CenterWeightedAverage */
-      break;
-    case CAMERA_METERING_SPOT:
-      meta->metering_mode = 3; /* Spot */
-      break;
-    case CAMERA_METERING_MATRIX:
-    default:
-      meta->metering_mode = 5; /* Pattern / Matrix */
-      break;
-    }
-
-    if (exp_status->awb_locked || exp_status->wb_mode != CAMERA_WB_MODE_AUTO) {
-      meta->wb_mode = 1; /* Manual White Balance */
-    } else {
-      meta->wb_mode = 0; /* Auto White Balance */
-    }
-
-    switch (exp_status->wb_mode) {
-    case CAMERA_WB_MODE_DAYLIGHT:
-      meta->light_source = 1; /* Daylight */
-      break;
-    case CAMERA_WB_MODE_FLUORESCENT:
-      meta->light_source = 2; /* Fluorescent */
-      break;
-    case CAMERA_WB_MODE_TUNGSTEN:
-      meta->light_source = 3; /* Tungsten (incandescent light) */
-      break;
-    case CAMERA_WB_MODE_CLOUDY:
-      meta->light_source = 10; /* Cloudy weather */
-      break;
-    case CAMERA_WB_MODE_SHADE:
-      meta->light_source = 11; /* Shade */
-      break;
-    case CAMERA_WB_MODE_KELVIN:
-      meta->light_source = 255; /* Other light source */
-      break;
-    case CAMERA_WB_MODE_AUTO:
-    default:
-      meta->light_source = 0; /* Unknown / Auto */
-      break;
-    }
+    exif_apply_exposure_status(meta, exp_status);
   } else {
     meta->exposure_us = 16667;
     meta->iso_value = 100;
@@ -173,7 +205,7 @@ void exif_metadata_init(ExifMetadata *meta, const char *camera_model, int width,
  */
 static void put_ifd_short(uint8_t *entry_ptr, uint16_t tag, uint16_t value) {
   write_le16(entry_ptr + 0, tag);
-  write_le16(entry_ptr + 2, TIFF_TYPE_SHORT);
+  write_le16(entry_ptr + 2, EXIF_TIFF_TYPE_SHORT);
   write_le32(entry_ptr + 4, 1);
   write_le16(entry_ptr + 8, value);
   write_le16(entry_ptr + 10, 0);
@@ -181,7 +213,7 @@ static void put_ifd_short(uint8_t *entry_ptr, uint16_t tag, uint16_t value) {
 
 static void put_ifd_long(uint8_t *entry_ptr, uint16_t tag, uint32_t value) {
   write_le16(entry_ptr + 0, tag);
-  write_le16(entry_ptr + 2, TIFF_TYPE_LONG);
+  write_le16(entry_ptr + 2, EXIF_TIFF_TYPE_LONG);
   write_le32(entry_ptr + 4, 1);
   write_le32(entry_ptr + 8, value);
 }
@@ -189,7 +221,7 @@ static void put_ifd_long(uint8_t *entry_ptr, uint16_t tag, uint32_t value) {
 static void put_ifd_undefined4(uint8_t *entry_ptr, uint16_t tag,
                                const char bytes[4]) {
   write_le16(entry_ptr + 0, tag);
-  write_le16(entry_ptr + 2, TIFF_TYPE_UNDEFINED);
+  write_le16(entry_ptr + 2, EXIF_TIFF_TYPE_UNDEFINED);
   write_le32(entry_ptr + 4, 4);
   memcpy(entry_ptr + 8, bytes, 4);
 }
@@ -203,7 +235,7 @@ static bool put_ifd_ascii(uint8_t *tiff_base, size_t tiff_cap,
   size_t count = strlen(str) + 1; /* Include NUL terminator */
 
   write_le16(entry_ptr + 0, tag);
-  write_le16(entry_ptr + 2, TIFF_TYPE_ASCII);
+  write_le16(entry_ptr + 2, EXIF_TIFF_TYPE_ASCII);
   write_le32(entry_ptr + 4, (uint32_t)count);
 
   if (count <= 4) {
@@ -237,7 +269,7 @@ static bool put_ifd_rational(uint8_t *tiff_base, size_t tiff_cap,
     return false;
   }
   write_le16(entry_ptr + 0, tag);
-  write_le16(entry_ptr + 2, TIFF_TYPE_RATIONAL);
+  write_le16(entry_ptr + 2, EXIF_TIFF_TYPE_RATIONAL);
   write_le32(entry_ptr + 4, 1);
   write_le32(entry_ptr + 8, (uint32_t)off);
 
@@ -255,7 +287,7 @@ static bool put_ifd_srational(uint8_t *tiff_base, size_t tiff_cap,
     return false;
   }
   write_le16(entry_ptr + 0, tag);
-  write_le16(entry_ptr + 2, TIFF_TYPE_SRATIONAL);
+  write_le16(entry_ptr + 2, EXIF_TIFF_TYPE_SRATIONAL);
   write_le32(entry_ptr + 4, 1);
   write_le32(entry_ptr + 8, (uint32_t)off);
 
@@ -300,45 +332,46 @@ size_t exif_build_app1_segment_with_thumbnail(const ExifMetadata *meta,
   const char *dt_str = meta->datetime_str[0] != '\0' ? meta->datetime_str
                                                      : "2026:01:01 00:00:00";
 
-  /* IFD0 Entry 0: 0x010F Make */
-  if (!put_ifd_ascii(tiff_base, tiff_cap, ifd0_entries + 0 * 12, 0x010F,
+  /* IFD0 Entry 0: Make */
+  if (!put_ifd_ascii(tiff_base, tiff_cap, ifd0_entries + 0 * 12, EXIF_TAG_MAKE,
                      meta->make, &data_off)) {
     return 0;
   }
-  /* IFD0 Entry 1: 0x0110 Model */
-  if (!put_ifd_ascii(tiff_base, tiff_cap, ifd0_entries + 1 * 12, 0x0110,
+  /* IFD0 Entry 1: Model */
+  if (!put_ifd_ascii(tiff_base, tiff_cap, ifd0_entries + 1 * 12, EXIF_TAG_MODEL,
                      meta->model, &data_off)) {
     return 0;
   }
-  /* IFD0 Entry 2: 0x0112 Orientation (1 = normal) */
-  put_ifd_short(ifd0_entries + 2 * 12, 0x0112, 1);
-  /* IFD0 Entry 3: 0x011A XResolution (72/1) */
-  if (!put_ifd_rational(tiff_base, tiff_cap, ifd0_entries + 3 * 12, 0x011A, 72,
-                        1, &data_off)) {
+  /* IFD0 Entry 2: Orientation (1 = normal) */
+  put_ifd_short(ifd0_entries + 2 * 12, EXIF_TAG_ORIENTATION, 1);
+  /* IFD0 Entry 3: XResolution (72/1) */
+  if (!put_ifd_rational(tiff_base, tiff_cap, ifd0_entries + 3 * 12,
+                        EXIF_TAG_X_RESOLUTION, 72, 1, &data_off)) {
     return 0;
   }
-  /* IFD0 Entry 4: 0x011B YResolution (72/1) */
-  if (!put_ifd_rational(tiff_base, tiff_cap, ifd0_entries + 4 * 12, 0x011B, 72,
-                        1, &data_off)) {
+  /* IFD0 Entry 4: YResolution (72/1) */
+  if (!put_ifd_rational(tiff_base, tiff_cap, ifd0_entries + 4 * 12,
+                        EXIF_TAG_Y_RESOLUTION, 72, 1, &data_off)) {
     return 0;
   }
-  /* IFD0 Entry 5: 0x0128 ResolutionUnit (2 = inches) */
-  put_ifd_short(ifd0_entries + 5 * 12, 0x0128, 2);
-  /* IFD0 Entry 6: 0x0131 Software */
-  if (!put_ifd_ascii(tiff_base, tiff_cap, ifd0_entries + 6 * 12, 0x0131,
-                     meta->software, &data_off)) {
+  /* IFD0 Entry 5: ResolutionUnit (2 = inches) */
+  put_ifd_short(ifd0_entries + 5 * 12, EXIF_TAG_RESOLUTION_UNIT, 2);
+  /* IFD0 Entry 6: Software */
+  if (!put_ifd_ascii(tiff_base, tiff_cap, ifd0_entries + 6 * 12,
+                     EXIF_TAG_SOFTWARE, meta->software, &data_off)) {
     return 0;
   }
-  /* IFD0 Entry 7: 0x0132 DateTime */
-  if (!put_ifd_ascii(tiff_base, tiff_cap, ifd0_entries + 7 * 12, 0x0132, dt_str,
-                     &data_off)) {
+  /* IFD0 Entry 7: DateTime */
+  if (!put_ifd_ascii(tiff_base, tiff_cap, ifd0_entries + 7 * 12,
+                     EXIF_TAG_DATETIME, dt_str, &data_off)) {
     return 0;
   }
 
   /* SubIFD starts right after IFD0's data area */
   size_t subifd_off = data_off;
-  /* IFD0 Entry 8: 0x8769 ExifIFDPointer */
-  put_ifd_long(ifd0_entries + 8 * 12, 0x8769, (uint32_t)subifd_off);
+  /* IFD0 Entry 8: ExifIFDPointer */
+  put_ifd_long(ifd0_entries + 8 * 12, EXIF_TAG_EXIF_IFD_POINTER,
+               (uint32_t)subifd_off);
 
   /* 3. Exif SubIFD (15 entries, sorted by tag in ascending order) */
   const uint16_t sub_count = 15;
@@ -353,88 +386,90 @@ size_t exif_build_app1_segment_with_thumbnail(const ExifMetadata *meta,
 
   data_off = sub_next_ptr_off + 4;
 
-  /* SubIFD Entry 0: 0x829A ExposureTime (RATIONAL) */
+  /* SubIFD Entry 0: ExposureTime (RATIONAL) */
   uint32_t exp_num =
       meta->exposure_us > 0 ? (uint32_t)meta->exposure_us : 16667U;
   uint32_t exp_den = 1000000U;
   uint32_t g = gcd_u32(exp_num, exp_den);
   exp_num /= g;
   exp_den /= g;
-  if (!put_ifd_rational(tiff_base, tiff_cap, sub_entries + 0 * 12, 0x829A,
-                        exp_num, exp_den, &data_off)) {
+  if (!put_ifd_rational(tiff_base, tiff_cap, sub_entries + 0 * 12,
+                        EXIF_TAG_EXPOSURE_TIME, exp_num, exp_den, &data_off)) {
     return 0;
   }
 
-  /* SubIFD Entry 1: 0x829D FNumber (RATIONAL) */
+  /* SubIFD Entry 1: FNumber (RATIONAL) */
   uint32_t f_num =
       meta->f_number > 0.0f ? (uint32_t)(meta->f_number * 100.0f + 0.5f) : 180U;
-  if (!put_ifd_rational(tiff_base, tiff_cap, sub_entries + 1 * 12, 0x829D,
-                        f_num, 100U, &data_off)) {
+  if (!put_ifd_rational(tiff_base, tiff_cap, sub_entries + 1 * 12,
+                        EXIF_TAG_FNUMBER, f_num, 100U, &data_off)) {
     return 0;
   }
 
-  /* SubIFD Entry 2: 0x8827 ISOSpeedRatings (SHORT) */
+  /* SubIFD Entry 2: ISOSpeedRatings (SHORT) */
   uint16_t iso_u16 =
       meta->iso_value > 0
           ? (meta->iso_value > 65535 ? 65535U : (uint16_t)meta->iso_value)
           : 100U;
-  put_ifd_short(sub_entries + 2 * 12, 0x8827, iso_u16);
+  put_ifd_short(sub_entries + 2 * 12, EXIF_TAG_ISO_SPEED_RATINGS, iso_u16);
 
-  /* SubIFD Entry 3: 0x9000 ExifVersion (UNDEFINED "0230") */
-  put_ifd_undefined4(sub_entries + 3 * 12, 0x9000, "0230");
+  /* SubIFD Entry 3: ExifVersion (UNDEFINED "0230") */
+  put_ifd_undefined4(sub_entries + 3 * 12, EXIF_TAG_EXIF_VERSION, "0230");
 
-  /* SubIFD Entry 4: 0x9003 DateTimeOriginal */
-  if (!put_ifd_ascii(tiff_base, tiff_cap, sub_entries + 4 * 12, 0x9003, dt_str,
-                     &data_off)) {
+  /* SubIFD Entry 4: DateTimeOriginal */
+  if (!put_ifd_ascii(tiff_base, tiff_cap, sub_entries + 4 * 12,
+                     EXIF_TAG_DATETIME_ORIGINAL, dt_str, &data_off)) {
     return 0;
   }
 
-  /* SubIFD Entry 5: 0x9004 DateTimeDigitized */
-  if (!put_ifd_ascii(tiff_base, tiff_cap, sub_entries + 5 * 12, 0x9004, dt_str,
-                     &data_off)) {
+  /* SubIFD Entry 5: DateTimeDigitized */
+  if (!put_ifd_ascii(tiff_base, tiff_cap, sub_entries + 5 * 12,
+                     EXIF_TAG_DATETIME_DIGITIZED, dt_str, &data_off)) {
     return 0;
   }
 
-  /* SubIFD Entry 6: 0x9204 ExposureBiasValue (SRATIONAL, in 1/30 EV units) */
+  /* SubIFD Entry 6: ExposureBiasValue (SRATIONAL, in 1/30 EV units) */
   int32_t ev_num = (int32_t)roundf(meta->ev_bias * 30.0f);
   int32_t ev_den = 30;
-  if (!put_ifd_srational(tiff_base, tiff_cap, sub_entries + 6 * 12, 0x9204,
-                         ev_num, ev_den, &data_off)) {
+  if (!put_ifd_srational(tiff_base, tiff_cap, sub_entries + 6 * 12,
+                         EXIF_TAG_EXPOSURE_BIAS, ev_num, ev_den, &data_off)) {
     return 0;
   }
 
-  /* SubIFD Entry 7: 0x9207 MeteringMode (SHORT: 2=Center, 3=Spot, 5=Pattern) */
-  put_ifd_short(sub_entries + 7 * 12, 0x9207,
-                meta->metering_mode > 0 ? meta->metering_mode : 5U);
+  /* SubIFD Entry 7: MeteringMode (SHORT: 2=Center, 3=Spot, 5=Pattern) */
+  put_ifd_short(sub_entries + 7 * 12, EXIF_TAG_METERING_MODE,
+                meta->metering_mode > 0 ? meta->metering_mode
+                                        : EXIF_METERING_PATTERN);
 
-  /* SubIFD Entry 8: 0x9208 LightSource (SHORT) */
-  put_ifd_short(sub_entries + 8 * 12, 0x9208, meta->light_source);
+  /* SubIFD Entry 8: LightSource (SHORT) */
+  put_ifd_short(sub_entries + 8 * 12, EXIF_TAG_LIGHT_SOURCE,
+                meta->light_source);
 
-  /* SubIFD Entry 9: 0x920A FocalLength (RATIONAL) */
+  /* SubIFD Entry 9: FocalLength (RATIONAL) */
   uint32_t fl_num = meta->focal_length_mm > 0.0f
                         ? (uint32_t)(meta->focal_length_mm * 100.0f + 0.5f)
                         : 474U;
-  if (!put_ifd_rational(tiff_base, tiff_cap, sub_entries + 9 * 12, 0x920A,
-                        fl_num, 100U, &data_off)) {
+  if (!put_ifd_rational(tiff_base, tiff_cap, sub_entries + 9 * 12,
+                        EXIF_TAG_FOCAL_LENGTH, fl_num, 100U, &data_off)) {
     return 0;
   }
 
-  /* SubIFD Entry 10: 0xA001 ColorSpace (1 = sRGB) */
-  put_ifd_short(sub_entries + 10 * 12, 0xA001, 1);
+  /* SubIFD Entry 10: ColorSpace (1 = sRGB) */
+  put_ifd_short(sub_entries + 10 * 12, EXIF_TAG_COLOR_SPACE, 1);
 
-  /* SubIFD Entry 11: 0xA002 PixelXDimension (LONG) */
-  put_ifd_long(sub_entries + 11 * 12, 0xA002,
+  /* SubIFD Entry 11: PixelXDimension (LONG) */
+  put_ifd_long(sub_entries + 11 * 12, EXIF_TAG_PIXEL_X_DIM,
                meta->width > 0 ? (uint32_t)meta->width : 0U);
 
-  /* SubIFD Entry 12: 0xA003 PixelYDimension (LONG) */
-  put_ifd_long(sub_entries + 12 * 12, 0xA003,
+  /* SubIFD Entry 12: PixelYDimension (LONG) */
+  put_ifd_long(sub_entries + 12 * 12, EXIF_TAG_PIXEL_Y_DIM,
                meta->height > 0 ? (uint32_t)meta->height : 0U);
 
-  /* SubIFD Entry 13: 0xA402 ExposureMode (0 = Auto, 1 = Manual) */
-  put_ifd_short(sub_entries + 13 * 12, 0xA402, meta->exp_mode);
+  /* SubIFD Entry 13: ExposureMode (0 = Auto, 1 = Manual) */
+  put_ifd_short(sub_entries + 13 * 12, EXIF_TAG_EXPOSURE_MODE, meta->exp_mode);
 
-  /* SubIFD Entry 14: 0xA403 WhiteBalance (0 = Auto, 1 = Manual) */
-  put_ifd_short(sub_entries + 14 * 12, 0xA403, meta->wb_mode);
+  /* SubIFD Entry 14: WhiteBalance (0 = Auto, 1 = Manual) */
+  put_ifd_short(sub_entries + 14 * 12, EXIF_TAG_WHITE_BALANCE, meta->wb_mode);
 
   /* 4. Optional IFD1 (Compressed JPEG Thumbnail, 6 entries sorted by tag) */
   if (thumb_jpeg && thumb_size >= 4 && thumb_jpeg[0] == 0xFF &&
@@ -456,20 +491,22 @@ size_t exif_build_app1_segment_with_thumbnail(const ExifMetadata *meta,
       uint8_t *ifd1_entries = tiff_base + ifd1_off + 2;
       write_le32(tiff_base + ifd1_next_ptr_off, 0);
 
-      /* IFD1 Entry 0: 0x0103 Compression (6 = JPEG) */
-      put_ifd_short(ifd1_entries + 0 * 12, 0x0103, 6);
-      /* IFD1 Entry 1: 0x011A XResolution (72/1) */
-      put_ifd_rational(tiff_base, tiff_cap, ifd1_entries + 1 * 12, 0x011A, 72,
-                       1, &ifd1_data_off);
-      /* IFD1 Entry 2: 0x011B YResolution (72/1) */
-      put_ifd_rational(tiff_base, tiff_cap, ifd1_entries + 2 * 12, 0x011B, 72,
-                       1, &ifd1_data_off);
-      /* IFD1 Entry 3: 0x0128 ResolutionUnit (2 = inches) */
-      put_ifd_short(ifd1_entries + 3 * 12, 0x0128, 2);
-      /* IFD1 Entry 4: 0x0201 JPEGInterchangeFormat (offset from tiff_base) */
-      put_ifd_long(ifd1_entries + 4 * 12, 0x0201, (uint32_t)ifd1_data_off);
-      /* IFD1 Entry 5: 0x0202 JPEGInterchangeFormatLength */
-      put_ifd_long(ifd1_entries + 5 * 12, 0x0202, (uint32_t)thumb_size);
+      /* IFD1 Entry 0: Compression (6 = JPEG) */
+      put_ifd_short(ifd1_entries + 0 * 12, EXIF_TAG_COMPRESSION, 6);
+      /* IFD1 Entry 1: XResolution (72/1) */
+      put_ifd_rational(tiff_base, tiff_cap, ifd1_entries + 1 * 12,
+                       EXIF_TAG_X_RESOLUTION, 72, 1, &ifd1_data_off);
+      /* IFD1 Entry 2: YResolution (72/1) */
+      put_ifd_rational(tiff_base, tiff_cap, ifd1_entries + 2 * 12,
+                       EXIF_TAG_Y_RESOLUTION, 72, 1, &ifd1_data_off);
+      /* IFD1 Entry 3: ResolutionUnit (2 = inches) */
+      put_ifd_short(ifd1_entries + 3 * 12, EXIF_TAG_RESOLUTION_UNIT, 2);
+      /* IFD1 Entry 4: JPEGInterchangeFormat (offset from tiff_base) */
+      put_ifd_long(ifd1_entries + 4 * 12, EXIF_TAG_THUMB_OFFSET,
+                   (uint32_t)ifd1_data_off);
+      /* IFD1 Entry 5: JPEGInterchangeFormatLength */
+      put_ifd_long(ifd1_entries + 5 * 12, EXIF_TAG_THUMB_LENGTH,
+                   (uint32_t)thumb_size);
 
       memcpy(tiff_base + ifd1_data_off, thumb_jpeg, thumb_size);
       data_off = ifd1_data_off + thumb_size;

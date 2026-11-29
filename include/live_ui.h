@@ -15,6 +15,12 @@ extern "C" {
 #endif
 
 /*
+ * Maximum number of option and sub-option hitboxes inside a Live View popup.
+ */
+#define LIVE_POPUP_MAX_OPTIONS 16
+#define LIVE_POPUP_MAX_SUB_OPTIONS 8
+
+/*
  * Active popup selector type in Live View mode.
  */
 typedef enum LivePopupType {
@@ -149,9 +155,9 @@ typedef struct LiveUiController {
   SDL_Rect popup_sub_minus;
   SDL_Rect popup_sub_plus;
   SDL_Rect popup_sub_reset;
-  SDL_Rect popup_sub_rects[8];
+  SDL_Rect popup_sub_rects[LIVE_POPUP_MAX_SUB_OPTIONS];
   int popup_sub_count;
-  SDL_Rect popup_opt_rects[16];
+  SDL_Rect popup_opt_rects[LIVE_POPUP_MAX_OPTIONS];
   int popup_opt_count;
 
   /* Live View interactive button hitboxes */

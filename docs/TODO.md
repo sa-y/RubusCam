@@ -239,15 +239,15 @@ SDL2 / SDL2_ttf への移行およびフォントテクスチャキャッシュ�
 - [x] **スレッド間のデータ競合（時刻メンバーの無保護アクセス）の解消** `[優先度: 高]` *(対応完了)*
   - `m_asyncStillStartTime` / `m_burstStartTime` / `m_lastBurstFrameTime` がロックなし・非 atomic のまま、メインスレッドと libcamera コールバックスレッドの両方から読み書きされている。
   - `m_stillMutex` で保護するか、`std::atomic<int64_t>`（`steady_clock` のミリ秒/ナノ秒値）に置き換える (`src/camera_stream.cpp`)。
-- [ ] **mutex 解放後の共有変数参照の修正** `[優先度: 高]`
+- [x] **mutex 解放後の共有変数参照の修正** `[優先度: 高]` *(対応完了)*
   - `async_save_queue_push()` で `pthread_mutex_unlock(&q->mutex)` の後に `q->count` を `fprintf` で参照しているため、`unlock` 前にローカル変数へコピーしてからログ出力する (`src/async_save_queue.c`)。
-- [ ] **露出メタデータ変換ロジックの重複と仕様不整合の解消** `[優先度: 高]`
+- [x] **露出メタデータ変換ロジックの重複と仕様不整合の解消** `[優先度: 高]` *(対応完了)*
   - `exposure_us` の優先順位が逆転しており（`exif_writer.c` は実測値 `actual_exposure_us` 優先、`playback_manager.c` は設定値 `shutter_us_setting` 優先）、`playback_manager.c` 側では `iso_value` の下限 100 クランプと `light_source` 設定が欠落、さらに MeteringMode / LightSource の数値マッピングも重複している。
   - `CameraExposureStatus` → 共通メタデータ変換ロジックと Exif 定数（タグ番号・列挙値）を 1 箇所に統合する (`src/exif_writer.c`, `src/playback_manager.c`)。
-- [ ] **ポップアップ定数配列の重複定義と配列境界チェック不足の解消** `[優先度: 高]`
+- [x] **ポップアップ定数配列の重複定義と配列境界チェック不足の解消** `[優先度: 高]` *(対応完了)*
   - `EV_QUICK_STEPS` / `K_QUICK` が描画関数とクリック処理関数の両方に重複定義されており、変更時の不整合リスクがある。また `render_live_popup()` 内の `items[20]` や `ui->popup_opt_rects[16]` に対する上限チェックがない。
   - ファイル先頭の単一 `static const` 配列に統一し、追加ヘルパー関数側で容量チェックを行う (`src/live_ui.c`, `include/live_ui.h`)。
-- [ ] **HiDPI 環境でのウィンドウサイズ取得 API の統一** `[優先度: 高]`
+- [x] **HiDPI 環境でのウィンドウサイズ取得 API の統一** `[優先度: 高]` *(対応完了)*
   - `SDL_WINDOW_ALLOW_HIGHDPI` が有効な状態で `main.c` が `SDL_GetWindowSize()`、`playback_manager.c` が `SDL_GetRendererOutputSize()` を混用している。
   - 論理サイズ（`SDL_RenderSetLogicalSize` / `SDL_GetWindowSize`）か物理サイズかを方針統一する (`src/main.c`, `src/playback_manager.c`)。
 

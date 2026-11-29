@@ -33,6 +33,37 @@ static void show_mouse_cursor(LiveUiController *live_ui, uint32_t now_ms) {
   live_ui->last_mouse_move_ms = now_ms;
 }
 
+/*
+ * Keep UI layout and pointer coordinates in logical window coordinates while
+ * scaling rendering to physical drawable pixels on HiDPI displays.
+ */
+static void sync_window_dpi_scale(SDL_Window *window, SDL_Renderer *renderer,
+                                  int *out_win_w, int *out_win_h,
+                                  float *io_scale_x, float *io_scale_y) {
+  int win_w = 0;
+  int win_h = 0;
+  SDL_GetWindowSize(window, &win_w, &win_h);
+  if (win_w > 0 && win_h > 0) {
+    *out_win_w = win_w;
+    *out_win_h = win_h;
+  }
+
+  if (renderer && win_w > 0 && win_h > 0) {
+    int out_w = 0;
+    int out_h = 0;
+    if (SDL_GetRendererOutputSize(renderer, &out_w, &out_h) == 0 &&
+        out_w > 0 && out_h > 0) {
+      float scale_x = (float)out_w / (float)win_w;
+      float scale_y = (float)out_h / (float)win_h;
+      if (scale_x != *io_scale_x || scale_y != *io_scale_y) {
+        SDL_RenderSetScale(renderer, scale_x, scale_y);
+        *io_scale_x = scale_x;
+        *io_scale_y = scale_y;
+      }
+    }
+  }
+}
+
 static void dispatch_pointer_down(LiveUiController *live_ui,
                                   PlaybackManager *playback_mgr,
                                   CameraStream *camera,
@@ -304,6 +335,15 @@ int main(int argc, char *argv[]) {
     goto cleanup;
   }
 
+  float render_scale_x = 1.0f;
+  float render_scale_y = 1.0f;
+  sync_window_dpi_scale(window, renderer, &cur_win_w, &cur_win_h,
+                        &render_scale_x, &render_scale_y);
+  SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+              "%s: %d: Logical Size: (%d, %d), DPI Scale: (%.2f, %.2f)",
+              __FILE__, __LINE__, cur_win_w, cur_win_h, render_scale_x,
+              render_scale_y);
+
   // Initialize text renderer using SDL2_ttf
   text_renderer_init(NULL, 16);
 
@@ -387,7 +427,8 @@ int main(int argc, char *argv[]) {
   // 3. Main event & GPU rendering loop
   while (g_running) {
     uint32_t frame_start = SDL_GetTicks();
-    SDL_GetWindowSize(window, &cur_win_w, &cur_win_h);
+    sync_window_dpi_scale(window, renderer, &cur_win_w, &cur_win_h,
+                          &render_scale_x, &render_scale_y);
 
     // Process SDL events (Keyboard, Mouse, Mouse Wheel, and Touch Finger)
     SDL_Event event;

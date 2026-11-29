@@ -174,6 +174,14 @@ static const AebStepPreset AEB_STEP_PRESETS[] = {
 static const int AEB_STEP_PRESET_COUNT =
     (int)(sizeof(AEB_STEP_PRESETS) / sizeof(AEB_STEP_PRESETS[0]));
 
+static const int EV_QUICK_STEPS[] = {-6, -3, 0, 3, 6};
+static const int EV_QUICK_STEP_COUNT =
+    (int)(sizeof(EV_QUICK_STEPS) / sizeof(EV_QUICK_STEPS[0]));
+
+static const int KELVIN_QUICK_PRESETS[] = {2800, 4000, 5500, 6500, 8000};
+static const int KELVIN_QUICK_PRESET_COUNT =
+    (int)(sizeof(KELVIN_QUICK_PRESETS) / sizeof(KELVIN_QUICK_PRESETS[0]));
+
 static void live_ui_play_beep(LiveUiController *ui, float freq_hz,
                               int duration_ms, float volume) {
   if (!ui || ui->audio_dev == 0 || duration_ms <= 0 || freq_hz <= 20.0f) {
@@ -950,6 +958,61 @@ typedef struct {
   int rel_y;
 } PopupBtnItem;
 
+#define LIVE_POPUP_MAX_ITEMS                                                   \
+  (LIVE_POPUP_MAX_OPTIONS + LIVE_POPUP_MAX_SUB_OPTIONS)
+
+typedef struct {
+  PopupBtnItem items[LIVE_POPUP_MAX_ITEMS];
+  int count;
+} PopupItemList;
+
+static bool popup_items_add(PopupItemList *list, const char *label, int min_w,
+                            UiButtonStyle style, SDL_Rect *target_rect,
+                            bool force_new_row) {
+  if (!list || !label || list->count >= LIVE_POPUP_MAX_ITEMS) {
+    return false;
+  }
+  PopupBtnItem *it = &list->items[list->count++];
+  snprintf(it->label, sizeof(it->label), "%s", label);
+  it->min_w = min_w;
+  it->style = style;
+  it->target_rect = target_rect;
+  it->force_new_row = force_new_row;
+  it->rel_x = 0;
+  it->rel_y = 0;
+  return true;
+}
+
+static bool popup_add_option(LiveUiController *ui, PopupItemList *list,
+                             const char *label, int min_w, UiButtonStyle style,
+                             bool force_new_row) {
+  if (!ui || ui->popup_opt_count >= LIVE_POPUP_MAX_OPTIONS) {
+    return false;
+  }
+  int idx = ui->popup_opt_count;
+  if (!popup_items_add(list, label, min_w, style, &ui->popup_opt_rects[idx],
+                       force_new_row)) {
+    return false;
+  }
+  ui->popup_opt_count++;
+  return true;
+}
+
+static bool popup_add_sub_option(LiveUiController *ui, PopupItemList *list,
+                                 const char *label, int min_w,
+                                 UiButtonStyle style, bool force_new_row) {
+  if (!ui || ui->popup_sub_count >= LIVE_POPUP_MAX_SUB_OPTIONS) {
+    return false;
+  }
+  int idx = ui->popup_sub_count;
+  if (!popup_items_add(list, label, min_w, style, &ui->popup_sub_rects[idx],
+                       force_new_row)) {
+    return false;
+  }
+  ui->popup_sub_count++;
+  return true;
+}
+
 static int calc_button_width(const char *text, int min_w) {
   int tw = 0;
   int th = 0;
@@ -974,6 +1037,12 @@ static void render_live_popup(SDL_Renderer *renderer, LiveUiController *ui,
   ui->popup_opt_count = 0;
 
   if (ui->active_popup == LIVE_POPUP_NONE) {
+    for (int i = 0; i < LIVE_POPUP_MAX_OPTIONS; ++i) {
+      ui->popup_opt_rects[i] = (SDL_Rect){0, 0, 0, 0};
+    }
+    for (int i = 0; i < LIVE_POPUP_MAX_SUB_OPTIONS; ++i) {
+      ui->popup_sub_rects[i] = (SDL_Rect){0, 0, 0, 0};
+    }
     return;
   }
 
@@ -1052,242 +1121,152 @@ static void render_live_popup(SDL_Renderer *renderer, LiveUiController *ui,
   }
 
   /* Build list of buttons for the active popup */
-  PopupBtnItem items[20];
-  int item_count = 0;
+  PopupItemList list;
+  list.count = 0;
 
   if (ui->active_popup == LIVE_POPUP_ISO) {
-    ui->popup_opt_count = ISO_PRESET_COUNT;
     for (int i = 0; i < ISO_PRESET_COUNT; ++i) {
-      PopupBtnItem *it = &items[item_count++];
+      char lbl[48];
       if (ISO_PRESETS[i] == 0) {
-        snprintf(it->label, sizeof(it->label), "Auto");
+        snprintf(lbl, sizeof(lbl), "Auto");
       } else {
-        snprintf(it->label, sizeof(it->label), "ISO %d", ISO_PRESETS[i]);
+        snprintf(lbl, sizeof(lbl), "ISO %d", ISO_PRESETS[i]);
       }
-      it->min_w = 86;
-      it->style = (ui->iso_preset_index == i) ? UI_BTN_STYLE_ACTIVE
-                                              : UI_BTN_STYLE_DEFAULT;
-      it->target_rect = &ui->popup_opt_rects[i];
-      it->force_new_row = false;
+      popup_add_option(ui, &list, lbl, 86,
+                       (ui->iso_preset_index == i) ? UI_BTN_STYLE_ACTIVE
+                                                   : UI_BTN_STYLE_DEFAULT,
+                       false);
     }
   } else if (ui->active_popup == LIVE_POPUP_WB) {
-    ui->popup_opt_count = WB_PRESET_COUNT;
     for (int i = 0; i < WB_PRESET_COUNT; ++i) {
-      PopupBtnItem *it = &items[item_count++];
-      snprintf(it->label, sizeof(it->label), "%s", WB_PRESETS[i].ui_label);
-      it->min_w = 90;
-      it->style = (ui->wb_preset_index == i && !ui->awb_locked)
-                      ? UI_BTN_STYLE_ACTIVE
-                      : UI_BTN_STYLE_DEFAULT;
-      it->target_rect = &ui->popup_opt_rects[i];
-      it->force_new_row = false;
+      popup_add_option(ui, &list, WB_PRESETS[i].ui_label, 90,
+                       (ui->wb_preset_index == i && !ui->awb_locked)
+                           ? UI_BTN_STYLE_ACTIVE
+                           : UI_BTN_STYLE_DEFAULT,
+                       false);
     }
   } else if (ui->active_popup == LIVE_POPUP_MET) {
-    ui->popup_opt_count = METERING_PRESET_COUNT;
     for (int i = 0; i < METERING_PRESET_COUNT; ++i) {
-      PopupBtnItem *it = &items[item_count++];
-      snprintf(it->label, sizeof(it->label), "%s",
-               METERING_PRESETS[i].ui_label);
-      it->min_w = 116;
-      it->style = (ui->metering_preset_index == i) ? UI_BTN_STYLE_ACTIVE
-                                                   : UI_BTN_STYLE_DEFAULT;
-      it->target_rect = &ui->popup_opt_rects[i];
-      it->force_new_row = false;
+      popup_add_option(ui, &list, METERING_PRESETS[i].ui_label, 116,
+                       (ui->metering_preset_index == i) ? UI_BTN_STYLE_ACTIVE
+                                                        : UI_BTN_STYLE_DEFAULT,
+                       false);
     }
   } else if (ui->active_popup == LIVE_POPUP_QUAL) {
-    ui->popup_opt_count = JPEG_QUALITY_PRESET_COUNT;
     for (int i = 0; i < JPEG_QUALITY_PRESET_COUNT; ++i) {
-      PopupBtnItem *it = &items[item_count++];
-      snprintf(it->label, sizeof(it->label), "%s",
-               JPEG_QUALITY_PRESETS[i].name);
-      it->min_w = 136;
-      it->style = (ui->quality_preset_index == i) ? UI_BTN_STYLE_ACTIVE
-                                                  : UI_BTN_STYLE_DEFAULT;
-      it->target_rect = &ui->popup_opt_rects[i];
-      it->force_new_row = false;
+      popup_add_option(ui, &list, JPEG_QUALITY_PRESETS[i].name, 136,
+                       (ui->quality_preset_index == i) ? UI_BTN_STYLE_ACTIVE
+                                                       : UI_BTN_STYLE_DEFAULT,
+                       false);
     }
   } else if (ui->active_popup == LIVE_POPUP_EV) {
-    PopupBtnItem *it_minus = &items[item_count++];
-    snprintf(it_minus->label, sizeof(it_minus->label), "- 1/3 EV");
-    it_minus->min_w = 96;
-    it_minus->style = UI_BTN_STYLE_DEFAULT;
-    it_minus->target_rect = &ui->popup_btn_minus;
-    it_minus->force_new_row = false;
-
-    PopupBtnItem *it_reset = &items[item_count++];
-    snprintf(it_reset->label, sizeof(it_reset->label), "Reset 0.0 (Now: %+.1f)",
+    popup_items_add(&list, "- 1/3 EV", 96, UI_BTN_STYLE_DEFAULT,
+                    &ui->popup_btn_minus, false);
+    char reset_lbl[48];
+    snprintf(reset_lbl, sizeof(reset_lbl), "Reset 0.0 (Now: %+.1f)",
              (float)ui->ev_step_index / 3.0f);
-    it_reset->min_w = 172;
-    it_reset->style =
-        ui->ev_step_index == 0 ? UI_BTN_STYLE_ACTIVE : UI_BTN_STYLE_DEFAULT;
-    it_reset->target_rect = &ui->popup_btn_reset;
-    it_reset->force_new_row = false;
+    popup_items_add(&list, reset_lbl, 172,
+                    ui->ev_step_index == 0 ? UI_BTN_STYLE_ACTIVE
+                                           : UI_BTN_STYLE_DEFAULT,
+                    &ui->popup_btn_reset, false);
+    popup_items_add(&list, "+ 1/3 EV", 96, UI_BTN_STYLE_DEFAULT,
+                    &ui->popup_btn_plus, false);
 
-    PopupBtnItem *it_plus = &items[item_count++];
-    snprintf(it_plus->label, sizeof(it_plus->label), "+ 1/3 EV");
-    it_plus->min_w = 96;
-    it_plus->style = UI_BTN_STYLE_DEFAULT;
-    it_plus->target_rect = &ui->popup_btn_plus;
-    it_plus->force_new_row = false;
-
-    static const int EV_QUICK_STEPS[5] = {-6, -3, 0, 3, 6};
-    ui->popup_opt_count = 5;
-    for (int i = 0; i < 5; ++i) {
-      PopupBtnItem *it = &items[item_count++];
-      snprintf(it->label, sizeof(it->label), "%+d.0 EV", EV_QUICK_STEPS[i] / 3);
-      it->min_w = 76;
-      it->style = (ui->ev_step_index == EV_QUICK_STEPS[i])
-                      ? UI_BTN_STYLE_ACTIVE
-                      : UI_BTN_STYLE_DEFAULT;
-      it->target_rect = &ui->popup_opt_rects[i];
-      it->force_new_row = (i == 0);
+    for (int i = 0; i < EV_QUICK_STEP_COUNT; ++i) {
+      char lbl[48];
+      snprintf(lbl, sizeof(lbl), "%+d.0 EV", EV_QUICK_STEPS[i] / 3);
+      popup_add_option(ui, &list, lbl, 76,
+                       (ui->ev_step_index == EV_QUICK_STEPS[i])
+                           ? UI_BTN_STYLE_ACTIVE
+                           : UI_BTN_STYLE_DEFAULT,
+                       (i == 0));
     }
   } else if (ui->active_popup == LIVE_POPUP_TEMP) {
-    PopupBtnItem *it_minus = &items[item_count++];
-    snprintf(it_minus->label, sizeof(it_minus->label), "- 500K");
-    it_minus->min_w = 92;
-    it_minus->style = UI_BTN_STYLE_DEFAULT;
-    it_minus->target_rect = &ui->popup_btn_minus;
-    it_minus->force_new_row = false;
-
-    PopupBtnItem *it_reset = &items[item_count++];
-    snprintf(it_reset->label, sizeof(it_reset->label), "5500K (Now: %dK)",
+    popup_items_add(&list, "- 500K", 92, UI_BTN_STYLE_DEFAULT,
+                    &ui->popup_btn_minus, false);
+    char reset_lbl[48];
+    snprintf(reset_lbl, sizeof(reset_lbl), "5500K (Now: %dK)",
              ui->wb_kelvin_value);
-    it_reset->min_w = 168;
-    it_reset->style = ui->wb_kelvin_value == 5500 ? UI_BTN_STYLE_ACTIVE
-                                                  : UI_BTN_STYLE_DEFAULT;
-    it_reset->target_rect = &ui->popup_btn_reset;
-    it_reset->force_new_row = false;
+    popup_items_add(&list, reset_lbl, 168,
+                    ui->wb_kelvin_value == 5500 ? UI_BTN_STYLE_ACTIVE
+                                                : UI_BTN_STYLE_DEFAULT,
+                    &ui->popup_btn_reset, false);
+    popup_items_add(&list, "+ 500K", 92, UI_BTN_STYLE_DEFAULT,
+                    &ui->popup_btn_plus, false);
 
-    PopupBtnItem *it_plus = &items[item_count++];
-    snprintf(it_plus->label, sizeof(it_plus->label), "+ 500K");
-    it_plus->min_w = 92;
-    it_plus->style = UI_BTN_STYLE_DEFAULT;
-    it_plus->target_rect = &ui->popup_btn_plus;
-    it_plus->force_new_row = false;
-
-    static const int K_QUICK[5] = {2800, 4000, 5500, 6500, 8000};
-    ui->popup_opt_count = 5;
-    for (int i = 0; i < 5; ++i) {
-      PopupBtnItem *it = &items[item_count++];
-      snprintf(it->label, sizeof(it->label), "%dK", K_QUICK[i]);
-      it->min_w = 76;
-      it->style =
+    for (int i = 0; i < KELVIN_QUICK_PRESET_COUNT; ++i) {
+      char lbl[48];
+      snprintf(lbl, sizeof(lbl), "%dK", KELVIN_QUICK_PRESETS[i]);
+      popup_add_option(
+          ui, &list, lbl, 76,
           (WB_PRESETS[ui->wb_preset_index].mode == CAMERA_WB_MODE_KELVIN &&
-           ui->wb_kelvin_value == K_QUICK[i])
+           ui->wb_kelvin_value == KELVIN_QUICK_PRESETS[i])
               ? UI_BTN_STYLE_ACTIVE
-              : UI_BTN_STYLE_DEFAULT;
-      it->target_rect = &ui->popup_opt_rects[i];
-      it->force_new_row = (i == 0);
+              : UI_BTN_STYLE_DEFAULT,
+          (i == 0));
     }
   } else if (ui->active_popup == LIVE_POPUP_SS) {
-    ui->popup_opt_count = SHUTTER_PRESET_COUNT;
     for (int i = 0; i < SHUTTER_PRESET_COUNT; ++i) {
-      PopupBtnItem *it = &items[item_count++];
-      snprintf(it->label, sizeof(it->label), "%s", SHUTTER_PRESETS[i].label);
-      it->min_w = 88;
-      it->style = (ui->shutter_preset_index == i) ? UI_BTN_STYLE_ACTIVE
-                                                  : UI_BTN_STYLE_DEFAULT;
-      it->target_rect = &ui->popup_opt_rects[i];
-      it->force_new_row = false;
+      popup_add_option(ui, &list, SHUTTER_PRESETS[i].label, 88,
+                       (ui->shutter_preset_index == i) ? UI_BTN_STYLE_ACTIVE
+                                                       : UI_BTN_STYLE_DEFAULT,
+                       false);
     }
   } else if (ui->active_popup == LIVE_POPUP_GRID) {
-    ui->popup_opt_count = GRID_PRESET_COUNT;
     for (int i = 0; i < GRID_PRESET_COUNT; ++i) {
-      PopupBtnItem *it = &items[item_count++];
-      snprintf(it->label, sizeof(it->label), "%s",
-               GRID_PRESETS[i].popup_label);
-      it->min_w = 104;
-      it->style = (ui->grid_mode_index == i) ? UI_BTN_STYLE_ACTIVE
-                                             : UI_BTN_STYLE_DEFAULT;
-      it->target_rect = &ui->popup_opt_rects[i];
-      it->force_new_row = false;
+      popup_add_option(ui, &list, GRID_PRESETS[i].popup_label, 104,
+                       (ui->grid_mode_index == i) ? UI_BTN_STYLE_ACTIVE
+                                                  : UI_BTN_STYLE_DEFAULT,
+                       false);
     }
   } else if (ui->active_popup == LIVE_POPUP_ASPECT) {
-    ui->popup_opt_count = ASPECT_PRESET_COUNT;
     for (int i = 0; i < ASPECT_PRESET_COUNT; ++i) {
-      PopupBtnItem *it = &items[item_count++];
-      snprintf(it->label, sizeof(it->label), "%s",
-               ASPECT_PRESETS[i].popup_label);
-      it->min_w = 96;
-      it->style = (ui->aspect_mask_index == i) ? UI_BTN_STYLE_ACTIVE
-                                               : UI_BTN_STYLE_DEFAULT;
-      it->target_rect = &ui->popup_opt_rects[i];
-      it->force_new_row = false;
+      popup_add_option(ui, &list, ASPECT_PRESETS[i].popup_label, 96,
+                       (ui->aspect_mask_index == i) ? UI_BTN_STYLE_ACTIVE
+                                                    : UI_BTN_STYLE_DEFAULT,
+                       false);
     }
   } else if (ui->active_popup == LIVE_POPUP_DRIVE) {
-    ui->popup_opt_count = DRIVE_PRESET_COUNT;
     for (int i = 0; i < DRIVE_PRESET_COUNT; ++i) {
-      PopupBtnItem *it = &items[item_count++];
-      snprintf(it->label, sizeof(it->label), "%s",
-               DRIVE_PRESETS[i].popup_label);
-      it->min_w = 92;
-      it->style = (ui->drive_mode_index == i) ? UI_BTN_STYLE_ACTIVE
-                                              : UI_BTN_STYLE_DEFAULT;
-      it->target_rect = &ui->popup_opt_rects[i];
-      it->force_new_row = false;
+      popup_add_option(ui, &list, DRIVE_PRESETS[i].popup_label, 92,
+                       (ui->drive_mode_index == i) ? UI_BTN_STYLE_ACTIVE
+                                                   : UI_BTN_STYLE_DEFAULT,
+                       false);
     }
 
     LiveDriveMode dmode = DRIVE_PRESETS[ui->drive_mode_index].mode;
     if (dmode == LIVE_DRIVE_INTERVAL) {
-      PopupBtnItem *it_im = &items[item_count++];
-      snprintf(it_im->label, sizeof(it_im->label), "Intvl -");
-      it_im->min_w = 84;
-      it_im->style = UI_BTN_STYLE_DEFAULT;
-      it_im->target_rect = &ui->popup_btn_minus;
-      it_im->force_new_row = true;
-
-      PopupBtnItem *it_ir = &items[item_count++];
-      snprintf(it_ir->label, sizeof(it_ir->label), "Interval: %s",
+      popup_items_add(&list, "Intvl -", 84, UI_BTN_STYLE_DEFAULT,
+                      &ui->popup_btn_minus, true);
+      char ir_lbl[48];
+      snprintf(ir_lbl, sizeof(ir_lbl), "Interval: %s",
                INTERVAL_SEC_PRESETS[ui->interval_sec_index].label);
-      it_ir->min_w = 148;
-      it_ir->style = UI_BTN_STYLE_ACCENT;
-      it_ir->target_rect = &ui->popup_btn_reset;
-      it_ir->force_new_row = false;
+      popup_items_add(&list, ir_lbl, 148, UI_BTN_STYLE_ACCENT,
+                      &ui->popup_btn_reset, false);
+      popup_items_add(&list, "Intvl +", 84, UI_BTN_STYLE_DEFAULT,
+                      &ui->popup_btn_plus, false);
 
-      PopupBtnItem *it_ip = &items[item_count++];
-      snprintf(it_ip->label, sizeof(it_ip->label), "Intvl +");
-      it_ip->min_w = 84;
-      it_ip->style = UI_BTN_STYLE_DEFAULT;
-      it_ip->target_rect = &ui->popup_btn_plus;
-      it_ip->force_new_row = false;
-
-      PopupBtnItem *it_sm = &items[item_count++];
-      snprintf(it_sm->label, sizeof(it_sm->label), "Shots -");
-      it_sm->min_w = 84;
-      it_sm->style = UI_BTN_STYLE_DEFAULT;
-      it_sm->target_rect = &ui->popup_sub_minus;
-      it_sm->force_new_row = true;
-
-      PopupBtnItem *it_sr = &items[item_count++];
+      popup_items_add(&list, "Shots -", 84, UI_BTN_STYLE_DEFAULT,
+                      &ui->popup_sub_minus, true);
+      char sr_lbl[48];
       int scnt = INTERVAL_SHOT_PRESETS[ui->interval_shots_index].count;
       if (scnt == 0) {
-        snprintf(it_sr->label, sizeof(it_sr->label), "Shots: Inf (Unlimited)");
+        snprintf(sr_lbl, sizeof(sr_lbl), "Shots: Inf (Unlimited)");
       } else {
-        snprintf(it_sr->label, sizeof(it_sr->label), "Shots: %d frames", scnt);
+        snprintf(sr_lbl, sizeof(sr_lbl), "Shots: %d frames", scnt);
       }
-      it_sr->min_w = 148;
-      it_sr->style = UI_BTN_STYLE_ACCENT;
-      it_sr->target_rect = &ui->popup_sub_reset;
-      it_sr->force_new_row = false;
-
-      PopupBtnItem *it_sp = &items[item_count++];
-      snprintf(it_sp->label, sizeof(it_sp->label), "Shots +");
-      it_sp->min_w = 84;
-      it_sp->style = UI_BTN_STYLE_DEFAULT;
-      it_sp->target_rect = &ui->popup_sub_plus;
-      it_sp->force_new_row = false;
+      popup_items_add(&list, sr_lbl, 148, UI_BTN_STYLE_ACCENT,
+                      &ui->popup_sub_reset, false);
+      popup_items_add(&list, "Shots +", 84, UI_BTN_STYLE_DEFAULT,
+                      &ui->popup_sub_plus, false);
     } else if (dmode == LIVE_DRIVE_AEB) {
-      ui->popup_sub_count = AEB_STEP_PRESET_COUNT;
       for (int i = 0; i < AEB_STEP_PRESET_COUNT; ++i) {
-        PopupBtnItem *it = &items[item_count++];
-        snprintf(it->label, sizeof(it->label), "Step %s",
-                 AEB_STEP_PRESETS[i].label);
-        it->min_w = 112;
-        it->style = (ui->aeb_step_index == i) ? UI_BTN_STYLE_ACCENT
-                                              : UI_BTN_STYLE_DEFAULT;
-        it->target_rect = &ui->popup_sub_rects[i];
-        it->force_new_row = (i == 0);
+        char lbl[48];
+        snprintf(lbl, sizeof(lbl), "Step %s", AEB_STEP_PRESETS[i].label);
+        popup_add_sub_option(ui, &list, lbl, 112,
+                             (ui->aeb_step_index == i) ? UI_BTN_STYLE_ACCENT
+                                                       : UI_BTN_STYLE_DEFAULT,
+                             (i == 0));
       }
     }
   }
@@ -1303,15 +1282,15 @@ static void render_live_popup(SDL_Renderer *renderer, LiveUiController *ui,
   int cur_y = header_h;
   int max_right_x = pad_x;
 
-  for (int i = 0; i < item_count; ++i) {
-    int bw = calc_button_width(items[i].label, items[i].min_w);
-    if (items[i].force_new_row ||
+  for (int i = 0; i < list.count; ++i) {
+    int bw = calc_button_width(list.items[i].label, list.items[i].min_w);
+    if (list.items[i].force_new_row ||
         (cur_x > pad_x && cur_x + bw > max_panel_w - pad_x)) {
       cur_x = pad_x;
       cur_y += btn_h + gap_y;
     }
-    items[i].rel_x = cur_x;
-    items[i].rel_y = cur_y;
+    list.items[i].rel_x = cur_x;
+    list.items[i].rel_y = cur_y;
     if (cur_x + bw > max_right_x) {
       max_right_x = cur_x + bw;
     }
@@ -1360,16 +1339,23 @@ static void render_live_popup(SDL_Renderer *renderer, LiveUiController *ui,
       live_btn_pressed(ui, &ui->popup_btn_close), &ui->popup_btn_close);
 
   /* Pass 2: Draw all buttons inside the fitted panel */
-  for (int i = 0; i < item_count; ++i) {
+  for (int i = 0; i < list.count; ++i) {
     SDL_Rect r;
     text_renderer_draw_button(
-        renderer, items[i].label, panel.x + items[i].rel_x,
-        panel.y + items[i].rel_y, items[i].min_w, btn_h, items[i].style,
-        live_btn_hovered(ui, items[i].target_rect),
-        live_btn_pressed(ui, items[i].target_rect), &r);
-    if (items[i].target_rect) {
-      *(items[i].target_rect) = r;
+        renderer, list.items[i].label, panel.x + list.items[i].rel_x,
+        panel.y + list.items[i].rel_y, list.items[i].min_w, btn_h,
+        list.items[i].style, live_btn_hovered(ui, list.items[i].target_rect),
+        live_btn_pressed(ui, list.items[i].target_rect), &r);
+    if (list.items[i].target_rect) {
+      *(list.items[i].target_rect) = r;
     }
+  }
+
+  for (int i = ui->popup_opt_count; i < LIVE_POPUP_MAX_OPTIONS; ++i) {
+    ui->popup_opt_rects[i] = (SDL_Rect){0, 0, 0, 0};
+  }
+  for (int i = ui->popup_sub_count; i < LIVE_POPUP_MAX_SUB_OPTIONS; ++i) {
+    ui->popup_sub_rects[i] = (SDL_Rect){0, 0, 0, 0};
   }
 }
 
@@ -2312,8 +2298,14 @@ void live_ui_handle_pointer_up(LiveUiController *ui, CameraStream *camera,
         printf("[-] 露出補正 (EV): +0.00 EV\n");
         return;
       }
-      static const int EV_QUICK_STEPS[5] = {-6, -3, 0, 3, 6};
-      for (int i = 0; i < ui->popup_opt_count; ++i) {
+      int ev_opt_limit = ui->popup_opt_count;
+      if (ev_opt_limit > EV_QUICK_STEP_COUNT) {
+        ev_opt_limit = EV_QUICK_STEP_COUNT;
+      }
+      if (ev_opt_limit > LIVE_POPUP_MAX_OPTIONS) {
+        ev_opt_limit = LIVE_POPUP_MAX_OPTIONS;
+      }
+      for (int i = 0; i < ev_opt_limit; ++i) {
         if (ui_rect_contains(&ui->popup_opt_rects[i], x, y) &&
             ui_rect_contains(&ui->popup_opt_rects[i], sx, sy)) {
           ui->ev_step_index = EV_QUICK_STEPS[i];
@@ -2339,16 +2331,26 @@ void live_ui_handle_pointer_up(LiveUiController *ui, CameraStream *camera,
         live_ui_set_kelvin(ui, camera, 5500);
         return;
       }
-      static const int K_QUICK[5] = {2800, 4000, 5500, 6500, 8000};
-      for (int i = 0; i < ui->popup_opt_count; ++i) {
+      int k_opt_limit = ui->popup_opt_count;
+      if (k_opt_limit > KELVIN_QUICK_PRESET_COUNT) {
+        k_opt_limit = KELVIN_QUICK_PRESET_COUNT;
+      }
+      if (k_opt_limit > LIVE_POPUP_MAX_OPTIONS) {
+        k_opt_limit = LIVE_POPUP_MAX_OPTIONS;
+      }
+      for (int i = 0; i < k_opt_limit; ++i) {
         if (ui_rect_contains(&ui->popup_opt_rects[i], x, y) &&
             ui_rect_contains(&ui->popup_opt_rects[i], sx, sy)) {
-          live_ui_set_kelvin(ui, camera, K_QUICK[i]);
+          live_ui_set_kelvin(ui, camera, KELVIN_QUICK_PRESETS[i]);
           return;
         }
       }
     } else if (ui->active_popup == LIVE_POPUP_DRIVE) {
-      for (int i = 0; i < ui->popup_opt_count; ++i) {
+      int drv_opt_limit = ui->popup_opt_count;
+      if (drv_opt_limit > LIVE_POPUP_MAX_OPTIONS) {
+        drv_opt_limit = LIVE_POPUP_MAX_OPTIONS;
+      }
+      for (int i = 0; i < drv_opt_limit; ++i) {
         if (ui_rect_contains(&ui->popup_opt_rects[i], x, y) &&
             ui_rect_contains(&ui->popup_opt_rects[i], sx, sy)) {
           live_ui_set_drive_index(ui, camera, i);
@@ -2388,7 +2390,11 @@ void live_ui_handle_pointer_up(LiveUiController *ui, CameraStream *camera,
           return;
         }
       } else if (dmode == LIVE_DRIVE_AEB) {
-        for (int i = 0; i < ui->popup_sub_count; ++i) {
+        int sub_limit = ui->popup_sub_count;
+        if (sub_limit > LIVE_POPUP_MAX_SUB_OPTIONS) {
+          sub_limit = LIVE_POPUP_MAX_SUB_OPTIONS;
+        }
+        for (int i = 0; i < sub_limit; ++i) {
           if (ui_rect_contains(&ui->popup_sub_rects[i], x, y) &&
               ui_rect_contains(&ui->popup_sub_rects[i], sx, sy)) {
             live_ui_set_aeb_step_index(ui, i);
@@ -2397,7 +2403,11 @@ void live_ui_handle_pointer_up(LiveUiController *ui, CameraStream *camera,
         }
       }
     } else {
-      for (int i = 0; i < ui->popup_opt_count; ++i) {
+      int opt_limit = ui->popup_opt_count;
+      if (opt_limit > LIVE_POPUP_MAX_OPTIONS) {
+        opt_limit = LIVE_POPUP_MAX_OPTIONS;
+      }
+      for (int i = 0; i < opt_limit; ++i) {
         if (ui_rect_contains(&ui->popup_opt_rects[i], x, y) &&
             ui_rect_contains(&ui->popup_opt_rects[i], sx, sy)) {
           if (ui->active_popup == LIVE_POPUP_SS) {

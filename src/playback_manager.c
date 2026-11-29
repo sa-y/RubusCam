@@ -8,6 +8,7 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_image.h>
 
+#include "exif_writer.h"
 #include "text_renderer.h"
 
 static const float ZOOM_FACTORS[] = {1.0f, 2.0f, 4.0f, 8.0f};
@@ -280,30 +281,16 @@ populate_metadata_from_exposure_status(PhotoMetadata *meta, int width,
   if (!exp_status) {
     return;
   }
-  meta->exposure_us = exp_status->shutter_us_setting > 0
-                          ? exp_status->shutter_us_setting
-                          : exp_status->actual_exposure_us;
-  meta->iso_value =
-      exp_status->iso_setting > 0
-          ? exp_status->iso_setting
-          : (int)(exp_status->actual_analogue_gain * 100.0f + 0.5f);
-  meta->ev_bias = exp_status->ev_compensation;
-  meta->wb_mode =
-      (exp_status->awb_locked || exp_status->wb_mode != CAMERA_WB_MODE_AUTO)
-          ? 1
-          : 0;
-  switch (exp_status->metering_mode) {
-  case CAMERA_METERING_CENTRE_WEIGHTED:
-    meta->metering_mode = 2;
-    break;
-  case CAMERA_METERING_SPOT:
-    meta->metering_mode = 3;
-    break;
-  case CAMERA_METERING_MATRIX:
-  default:
-    meta->metering_mode = 5;
-    break;
-  }
+
+  ExifMetadata exif;
+  memset(&exif, 0, sizeof(exif));
+  exif_apply_exposure_status(&exif, exp_status);
+  meta->exposure_us = exif.exposure_us;
+  meta->iso_value = exif.iso_value;
+  meta->ev_bias = exif.ev_bias;
+  meta->metering_mode = exif.metering_mode;
+  meta->light_source = exif.light_source;
+  meta->wb_mode = exif.wb_mode;
 }
 
 static void parse_exif_ifd(const uint8_t *tiff_base, size_t tiff_len,
@@ -325,10 +312,12 @@ static void parse_exif_ifd(const uint8_t *tiff_base, size_t tiff_len,
     uint32_t count = read_u32(tiff_base + pos + 4, le);
     uint32_t val_offset = read_u32(tiff_base + pos + 8, le);
 
-    if (tag == 0x8769 && (type == 4 || type == 3)) {
+    if (tag == EXIF_TAG_EXIF_IFD_POINTER &&
+        (type == EXIF_TIFF_TYPE_LONG || type == EXIF_TIFF_TYPE_SHORT)) {
       /* Exif SubIFD pointer */
       parse_exif_ifd(tiff_base, tiff_len, val_offset, le, meta, depth + 1);
-    } else if (tag == 0x0110 && type == 2 && count > 0) {
+    } else if (tag == EXIF_TAG_MODEL && type == EXIF_TIFF_TYPE_ASCII &&
+               count > 0) {
       /* Camera Model (ASCII) */
       const uint8_t *str_ptr = (count <= 4) ? (tiff_base + pos + 8)
                                             : (val_offset + count <= tiff_len
@@ -342,9 +331,10 @@ static void parse_exif_ifd(const uint8_t *tiff_base, size_t tiff_len,
         meta->camera_model[copy_len] = '\0';
         meta->has_exif = true;
       }
-    } else if ((tag == 0x9003 || tag == 0x0132) && type == 2 && count > 0) {
-      /* DateTimeOriginal (0x9003) or DateTime (0x0132) */
-      if (tag == 0x0132 && meta->datetime_str[0] != '\0') {
+    } else if ((tag == EXIF_TAG_DATETIME_ORIGINAL || tag == EXIF_TAG_DATETIME) &&
+               type == EXIF_TIFF_TYPE_ASCII && count > 0) {
+      /* DateTimeOriginal or DateTime */
+      if (tag == EXIF_TAG_DATETIME && meta->datetime_str[0] != '\0') {
         continue;
       }
       const uint8_t *str_ptr = (count <= 4) ? (tiff_base + pos + 8)
@@ -359,15 +349,16 @@ static void parse_exif_ifd(const uint8_t *tiff_base, size_t tiff_len,
         meta->datetime_str[copy_len] = '\0';
         meta->has_exif = true;
       }
-    } else if (tag == 0x8827) {
+    } else if (tag == EXIF_TAG_ISO_SPEED_RATINGS) {
       /* ISOSpeedRatings (SHORT or LONG) */
-      if (type == 3) {
+      if (type == EXIF_TIFF_TYPE_SHORT) {
         meta->iso_value = (int)read_u16(tiff_base + pos + 8, le);
-      } else if (type == 4) {
+      } else if (type == EXIF_TIFF_TYPE_LONG) {
         meta->iso_value = (int)val_offset;
       }
       meta->has_exif = true;
-    } else if (tag == 0x829A && type == 5 && val_offset + 8 <= tiff_len) {
+    } else if (tag == EXIF_TAG_EXPOSURE_TIME &&
+               type == EXIF_TIFF_TYPE_RATIONAL && val_offset + 8 <= tiff_len) {
       /* ExposureTime (RATIONAL: num / den seconds) */
       uint32_t num = read_u32(tiff_base + val_offset, le);
       uint32_t den = read_u32(tiff_base + val_offset + 4, le);
@@ -376,7 +367,8 @@ static void parse_exif_ifd(const uint8_t *tiff_base, size_t tiff_len,
         meta->exposure_us = (int32_t)(secs * 1000000.0 + 0.5);
         meta->has_exif = true;
       }
-    } else if (tag == 0x829D && type == 5 && val_offset + 8 <= tiff_len) {
+    } else if (tag == EXIF_TAG_FNUMBER && type == EXIF_TIFF_TYPE_RATIONAL &&
+               val_offset + 8 <= tiff_len) {
       /* FNumber (RATIONAL) */
       uint32_t num = read_u32(tiff_base + val_offset, le);
       uint32_t den = read_u32(tiff_base + val_offset + 4, le);
@@ -384,7 +376,8 @@ static void parse_exif_ifd(const uint8_t *tiff_base, size_t tiff_len,
         meta->f_number = (float)num / (float)den;
         meta->has_exif = true;
       }
-    } else if (tag == 0x9204 && type == 10 && val_offset + 8 <= tiff_len) {
+    } else if (tag == EXIF_TAG_EXPOSURE_BIAS &&
+               type == EXIF_TIFF_TYPE_SRATIONAL && val_offset + 8 <= tiff_len) {
       /* ExposureBiasValue (SRATIONAL) */
       int32_t num = (int32_t)read_u32(tiff_base + val_offset, le);
       int32_t den = (int32_t)read_u32(tiff_base + val_offset + 4, le);
@@ -392,15 +385,16 @@ static void parse_exif_ifd(const uint8_t *tiff_base, size_t tiff_len,
         meta->ev_bias = (float)num / (float)den;
         meta->has_exif = true;
       }
-    } else if (tag == 0x9207 && type == 3) {
+    } else if (tag == EXIF_TAG_METERING_MODE && type == EXIF_TIFF_TYPE_SHORT) {
       /* MeteringMode (SHORT: 2=Center, 3=Spot, 5=Pattern) */
       meta->metering_mode = read_u16(tiff_base + pos + 8, le);
       meta->has_exif = true;
-    } else if (tag == 0x9208 && type == 3) {
+    } else if (tag == EXIF_TAG_LIGHT_SOURCE && type == EXIF_TIFF_TYPE_SHORT) {
       /* LightSource (SHORT) */
       meta->light_source = read_u16(tiff_base + pos + 8, le);
       meta->has_exif = true;
-    } else if (tag == 0x920A && type == 5 && val_offset + 8 <= tiff_len) {
+    } else if (tag == EXIF_TAG_FOCAL_LENGTH &&
+               type == EXIF_TIFF_TYPE_RATIONAL && val_offset + 8 <= tiff_len) {
       /* FocalLength (RATIONAL) */
       uint32_t num = read_u32(tiff_base + val_offset, le);
       uint32_t den = read_u32(tiff_base + val_offset + 4, le);
@@ -408,21 +402,23 @@ static void parse_exif_ifd(const uint8_t *tiff_base, size_t tiff_len,
         meta->focal_length_mm = (float)num / (float)den;
         meta->has_exif = true;
       }
-    } else if (tag == 0xA002 && meta->width <= 0) {
+    } else if (tag == EXIF_TAG_PIXEL_X_DIM && meta->width <= 0) {
       /* PixelXDimension (SHORT or LONG) */
-      int w = (type == 3) ? (int)read_u16(tiff_base + pos + 8, le)
-                          : (int)val_offset;
+      int w = (type == EXIF_TIFF_TYPE_SHORT)
+                  ? (int)read_u16(tiff_base + pos + 8, le)
+                  : (int)val_offset;
       if (w > 0) {
         meta->width = w;
       }
-    } else if (tag == 0xA003 && meta->height <= 0) {
+    } else if (tag == EXIF_TAG_PIXEL_Y_DIM && meta->height <= 0) {
       /* PixelYDimension (SHORT or LONG) */
-      int h = (type == 3) ? (int)read_u16(tiff_base + pos + 8, le)
-                          : (int)val_offset;
+      int h = (type == EXIF_TIFF_TYPE_SHORT)
+                  ? (int)read_u16(tiff_base + pos + 8, le)
+                  : (int)val_offset;
       if (h > 0) {
         meta->height = h;
       }
-    } else if (tag == 0xA403 && type == 3) {
+    } else if (tag == EXIF_TAG_WHITE_BALANCE && type == EXIF_TIFF_TYPE_SHORT) {
       /* WhiteBalance (SHORT: 0 = Auto, 1 = Manual) */
       meta->wb_mode = read_u16(tiff_base + pos + 8, le);
       meta->has_exif = true;
@@ -631,12 +627,13 @@ static bool thumbnail_segment_cb(uint8_t marker, const uint8_t *seg_data,
     }
     uint16_t tag = read_u16(tiff_base + epos, le);
     uint16_t type = read_u16(tiff_base + epos + 2, le);
-    uint32_t val = (type == 3) ? (uint32_t)read_u16(tiff_base + epos + 8, le)
-                               : read_u32(tiff_base + epos + 8, le);
-    if (tag == 0x0201) {
+    uint32_t val = (type == EXIF_TIFF_TYPE_SHORT)
+                       ? (uint32_t)read_u16(tiff_base + epos + 8, le)
+                       : read_u32(tiff_base + epos + 8, le);
+    if (tag == EXIF_TAG_THUMB_OFFSET) {
       /* JPEGInterchangeFormat (thumbnail offset in TIFF) */
       thumb_off = val;
-    } else if (tag == 0x0202) {
+    } else if (tag == EXIF_TAG_THUMB_LENGTH) {
       /* JPEGInterchangeFormatLength (thumbnail byte size) */
       thumb_len = val;
     }
@@ -770,6 +767,11 @@ void playback_manager_start_quick_review(
   populate_metadata_from_exposure_status(&pm->current_meta, width, height,
                                          exp_status);
 
+  /*
+   * UI layout and pointer coordinates use logical window size (via
+   * SDL_RenderSetScale), whereas the Quick Review texture cap uses the physical
+   * renderer output size to preserve crispness on HiDPI displays.
+   */
   int qr_max_w = 1280;
   int qr_max_h = 720;
   if (SDL_GetRendererOutputSize(renderer, &qr_max_w, &qr_max_h) != 0 ||
@@ -2021,25 +2023,10 @@ static void render_single_view(PlaybackManager *pm, SDL_Renderer *renderer,
       snprintf(optics_buf, sizeof(optics_buf), "   |   F%.1f  %.2fmm",
                pm->current_meta.f_number, pm->current_meta.focal_length_mm);
     }
-    const char *wb_label = pm->current_meta.wb_mode == 1 ? "Manual" : "Auto";
-    if (pm->current_meta.light_source == 1) {
-      wb_label = "Daylight";
-    } else if (pm->current_meta.light_source == 2) {
-      wb_label = "Fluoresc";
-    } else if (pm->current_meta.light_source == 3) {
-      wb_label = "Tungsten";
-    } else if (pm->current_meta.light_source == 10) {
-      wb_label = "Cloudy";
-    } else if (pm->current_meta.light_source == 11) {
-      wb_label = "Shade";
-    }
-
-    const char *met_label = "Matrix";
-    if (pm->current_meta.metering_mode == 2) {
-      met_label = "Center";
-    } else if (pm->current_meta.metering_mode == 3) {
-      met_label = "Spot";
-    }
+    const char *wb_label = exif_wb_label(pm->current_meta.wb_mode,
+                                         pm->current_meta.light_source);
+    const char *met_label =
+        exif_metering_mode_label(pm->current_meta.metering_mode);
 
     snprintf(line3, sizeof(line3),
              "Exif: SS %s  |  ISO %s  |  EV %+.1f%s  |  WB %s  |  Met %s  |  "

@@ -480,10 +480,17 @@ bool async_save_queue_push(AsyncSaveQueue *q, const char *filepath,
 
   pthread_mutex_lock(&q->mutex);
   if (q->stop_requested || q->count >= ASYNC_SAVE_QUEUE_CAPACITY) {
+    size_t current_count = q->count;
+    bool stopping = q->stop_requested;
     pthread_mutex_unlock(&q->mutex);
-    fprintf(stderr,
-            "[警告] バックグラウンド保存キューが満杯です (%zu / %d)。\n",
-            q->count, ASYNC_SAVE_QUEUE_CAPACITY);
+    if (stopping) {
+      fprintf(stderr,
+              "[警告] バックグラウンド保存キュー停止中のため追加できません。\n");
+    } else {
+      fprintf(stderr,
+              "[警告] バックグラウンド保存キューが満杯です (%zu / %d)。\n",
+              current_count, ASYNC_SAVE_QUEUE_CAPACITY);
+    }
     return false;
   }
 
