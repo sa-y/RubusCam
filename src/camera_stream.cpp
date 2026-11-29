@@ -143,9 +143,9 @@ struct CameraStream {
   std::map<int, MappedPlane> m_mappedBuffers;
 
   // Mutex & double-buffering for thread-safe preview access from C main loop
-  std::mutex m_frameMutex;
+  mutable std::mutex m_frameMutex;
   std::vector<uint8_t> m_latestFrame;
-  std::atomic<uint64_t> m_frameSequence{0};
+  uint64_t m_frameSequence = 0;
   bool m_hasNewFrame = false;
 
   // Synchronization & ring buffer for high-resolution still / burst capture
@@ -802,7 +802,7 @@ void CameraStream::requestCompleted(libcamera::Request *request) {
           m_latestFrame.resize(bytesUsed);
         }
         std::memcpy(m_latestFrame.data(), dataPtr, bytesUsed);
-        m_frameSequence.fetch_add(1, std::memory_order_release);
+        m_frameSequence++;
         m_hasNewFrame = true;
       }
     }
@@ -1404,8 +1404,8 @@ bool camera_stream_get_latest_frame(CameraStream *cam, uint8_t *out_buffer,
     return false;
 
   std::lock_guard<std::mutex> lock(cam->m_frameMutex);
-  uint64_t seq = cam->m_frameSequence.load(std::memory_order_relaxed);
-  if (!cam->m_hasNewFrame && out_sequence && *out_sequence == seq) {
+  if (!cam->m_hasNewFrame && out_sequence &&
+      *out_sequence == cam->m_frameSequence) {
     return false;
   }
 
@@ -1413,7 +1413,7 @@ bool camera_stream_get_latest_frame(CameraStream *cam, uint8_t *out_buffer,
   std::memcpy(out_buffer, cam->m_latestFrame.data(), copySize);
 
   if (out_sequence) {
-    *out_sequence = seq;
+    *out_sequence = cam->m_frameSequence;
   }
   cam->m_hasNewFrame = false;
   return true;
@@ -1753,7 +1753,11 @@ bool camera_stream_is_burst_mode(const CameraStream *cam) {
 }
 
 uint64_t camera_stream_get_frame_sequence(const CameraStream *cam) {
-  return cam ? cam->m_frameSequence.load(std::memory_order_acquire) : 0;
+  if (!cam) {
+    return 0;
+  }
+  std::lock_guard<std::mutex> lock(cam->m_frameMutex);
+  return cam->m_frameSequence;
 }
 
 } // extern "C"
