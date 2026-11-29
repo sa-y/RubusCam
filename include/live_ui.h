@@ -7,7 +7,9 @@
 #include <SDL2/SDL.h>
 
 #include "async_save_queue.h"
+#include "audio_beep.h"
 #include "camera_stream.h"
+#include "drive_controller.h"
 #include "playback_manager.h"
 #include "text_renderer.h"
 
@@ -39,26 +41,32 @@ typedef enum LivePopupType {
 } LivePopupType;
 
 /*
- * Drive & special shooting modes (Phase 4).
+ * Left-column Live View HUD parameter button indices.
  */
-typedef enum LiveDriveMode {
-  LIVE_DRIVE_SINGLE = 0,    /* Single shot (default) */
-  LIVE_DRIVE_TIMER_2S = 1,  /* 2-second self-timer */
-  LIVE_DRIVE_TIMER_10S = 2, /* 10-second self-timer */
-  LIVE_DRIVE_BURST = 3,     /* Continuous burst shooting while held */
-  LIVE_DRIVE_INTERVAL = 4,  /* Intervalometer (auto time-lapse stills) */
-  LIVE_DRIVE_AEB = 5        /* Auto Exposure Bracketing (3 shots: 0, -, +) */
-} LiveDriveMode;
+typedef enum LiveHudButtonId {
+  LIVE_HUD_BTN_SS = 0,
+  LIVE_HUD_BTN_ISO,
+  LIVE_HUD_BTN_EV,
+  LIVE_HUD_BTN_WB,
+  LIVE_HUD_BTN_TEMP,
+  LIVE_HUD_BTN_LOCK,
+  LIVE_HUD_BTN_MET,
+  LIVE_HUD_BTN_QUAL,
+  LIVE_HUD_BTN_GRID,
+  LIVE_HUD_BTN_ASPECT,
+  LIVE_HUD_BTN_DRIVE,
+  LIVE_HUD_BTN_COUNT
+} LiveHudButtonId;
 
 /*
  * Composition guide grid modes for the Live View viewfinder.
  */
 typedef enum LiveGridMode {
-  LIVE_GRID_OFF = 0,          /* Grid hidden (default) */
-  LIVE_GRID_THIRDS = 1,       /* Rule of Thirds (3x3) grid */
-  LIVE_GRID_GOLDEN = 2,       /* Golden Ratio (Phi ~ 1:0.618:1) grid */
-  LIVE_GRID_CROSSHAIR = 3,    /* Center crosshair reticle */
-  LIVE_GRID_THIRDS_CROSS = 4  /* Rule of Thirds + Center crosshair */
+  LIVE_GRID_OFF = 0,         /* Grid hidden (default) */
+  LIVE_GRID_THIRDS = 1,      /* Rule of Thirds (3x3) grid */
+  LIVE_GRID_GOLDEN = 2,      /* Golden Ratio (Phi ~ 1:0.618:1) grid */
+  LIVE_GRID_CROSSHAIR = 3,   /* Center crosshair reticle */
+  LIVE_GRID_THIRDS_CROSS = 4 /* Rule of Thirds + Center crosshair */
 } LiveGridMode;
 
 /*
@@ -87,45 +95,10 @@ typedef struct LiveUiController {
   int quality_preset_index;
   int grid_mode_index;
   int aspect_mask_index;
-  int drive_mode_index;
-  int interval_sec_index;
-  int interval_shots_index;
-  int aeb_step_index;
 
-  /* Self-timer runtime state */
-  bool timer_active;
-  uint32_t timer_start_ms;
-  uint32_t timer_duration_ms;
-  uint32_t timer_last_beep_ms;
-
-  /* Burst shooting runtime state */
-  bool burst_active;
-  bool burst_held_by_key;
-  bool burst_keyup_pending;
-  uint32_t burst_keyup_ms;
-  bool burst_held_by_pointer;
-  int burst_shot_count;
-
-  /* Interval shooting runtime state */
-  bool interval_active;
-  int interval_shots_taken;
-  int interval_target_shots;
-  uint32_t interval_step_ms;
-  uint32_t interval_next_shot_ms;
-  bool interval_waiting_capture;
-
-  /* Auto Exposure Bracketing (AEB) runtime state */
-  bool aeb_active;
-  int aeb_shot_index;
-  int aeb_base_ev_step;
-  int aeb_target_ev_steps[3];
-  bool aeb_waiting_settle;
-  bool aeb_waiting_capture;
-  uint64_t aeb_settle_start_seq;
-  uint32_t aeb_settle_start_ms;
-
-  /* SDL2 Audio device ID for synthesized self-timer & shutter beep tones */
-  uint32_t audio_dev;
+  /* Drive shooting state machine & audio beep synthesizer */
+  DriveController drive;
+  AudioBeep audio;
 
   /* Application quit requested via UI Quit button */
   bool quit_requested;
@@ -164,17 +137,7 @@ typedef struct LiveUiController {
   SDL_Rect top_btn_quit;
   SDL_Rect btn_shutter;
 
-  SDL_Rect hud_btn_ss;
-  SDL_Rect hud_btn_iso;
-  SDL_Rect hud_btn_ev;
-  SDL_Rect hud_btn_wb;
-  SDL_Rect hud_btn_temp;
-  SDL_Rect hud_btn_lock;
-  SDL_Rect hud_btn_met;
-  SDL_Rect hud_btn_qual;
-  SDL_Rect hud_btn_grid;
-  SDL_Rect hud_btn_aspect;
-  SDL_Rect hud_btn_drive;
+  SDL_Rect hud_btn_rects[LIVE_HUD_BTN_COUNT];
 
   SDL_Rect viewport_rect;
   SDL_Rect active_frame_rect;

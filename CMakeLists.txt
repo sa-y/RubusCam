@@ -32,6 +32,9 @@ set(SOURCES
     src/camera_stream.cpp
     src/text_renderer.c
     src/dcf_storage.c
+    src/audio_beep.c
+    src/image_utils.c
+    src/drive_controller.c
     src/live_ui.c
     src/playback_manager.c
     src/exif_writer.c

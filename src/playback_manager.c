@@ -10,6 +10,7 @@
 
 #include "app_log.h"
 #include "exif_writer.h"
+#include "image_utils.h"
 #include "text_renderer.h"
 
 static const float ZOOM_FACTORS[] = {1.0f, 2.0f, 4.0f, 8.0f};
@@ -50,106 +51,6 @@ static void free_grid_textures(PlaybackManager *pm) {
     pm->grid_tex_h[i] = 0;
   }
   pm->cached_grid_page = -1;
-}
-
-/*
- * Create a GPU texture from an SDL_Surface, automatically downscaling if the
- * surface exceeds the hardware renderer's max_texture_width/max_texture_height
- * (e.g. 4096px limit on Raspberry Pi 4 VideoCore VI vs 4608px IMX708 still).
- */
-static SDL_Texture *
-create_safe_texture_from_surface(SDL_Renderer *renderer, SDL_Surface *surf,
-                                 int max_target_w, int max_target_h,
-                                 int *out_tex_w, int *out_tex_h) {
-  if (!renderer || !surf) {
-    return NULL;
-  }
-
-  int limit_w = 4096;
-  int limit_h = 4096;
-  SDL_RendererInfo info;
-  if (SDL_GetRendererInfo(renderer, &info) == 0) {
-    if (info.max_texture_width > 0) {
-      limit_w = info.max_texture_width;
-    }
-    if (info.max_texture_height > 0) {
-      limit_h = info.max_texture_height;
-    }
-  }
-
-  if (max_target_w > 0 && max_target_w < limit_w) {
-    limit_w = max_target_w;
-  }
-  if (max_target_h > 0 && max_target_h < limit_h) {
-    limit_h = max_target_h;
-  }
-
-  if (surf->w <= limit_w && surf->h <= limit_h) {
-    SDL_Texture *tex = SDL_CreateTextureFromSurface(renderer, surf);
-    if (tex) {
-      if (out_tex_w) {
-        *out_tex_w = surf->w;
-      }
-      if (out_tex_h) {
-        *out_tex_h = surf->h;
-      }
-      return tex;
-    }
-  }
-
-  /* Scale down proportionally to fit within (limit_w, limit_h) */
-  float scale_x = (float)limit_w / (float)surf->w;
-  float scale_y = (float)limit_h / (float)surf->h;
-  float scale = scale_x < scale_y ? scale_x : scale_y;
-  int scaled_w = (int)((float)surf->w * scale);
-  int scaled_h = (int)((float)surf->h * scale);
-  if (scaled_w < 1) {
-    scaled_w = 1;
-  }
-  if (scaled_h < 1) {
-    scaled_h = 1;
-  }
-
-  Uint32 target_fmt = SDL_PIXELFORMAT_RGB24;
-  SDL_Surface *src_surf = surf;
-  SDL_Surface *converted_surf = NULL;
-
-  if (surf->format && (surf->format->format == SDL_PIXELFORMAT_RGB24 ||
-                       surf->format->format == SDL_PIXELFORMAT_BGR24)) {
-    target_fmt = surf->format->format;
-  } else {
-    converted_surf = SDL_ConvertSurfaceFormat(surf, SDL_PIXELFORMAT_RGB24, 0);
-    if (!converted_surf) {
-      return NULL;
-    }
-    src_surf = converted_surf;
-  }
-
-  SDL_Surface *scaled_surf =
-      SDL_CreateRGBSurfaceWithFormat(0, scaled_w, scaled_h, 24, target_fmt);
-  if (!scaled_surf) {
-    if (converted_surf) {
-      SDL_FreeSurface(converted_surf);
-    }
-    return NULL;
-  }
-
-  SDL_BlitScaled(src_surf, NULL, scaled_surf, NULL);
-  if (converted_surf) {
-    SDL_FreeSurface(converted_surf);
-  }
-
-  SDL_Texture *tex = SDL_CreateTextureFromSurface(renderer, scaled_surf);
-  if (tex) {
-    if (out_tex_w) {
-      *out_tex_w = scaled_w;
-    }
-    if (out_tex_h) {
-      *out_tex_h = scaled_h;
-    }
-  }
-  SDL_FreeSurface(scaled_surf);
-  return tex;
 }
 
 /* --------------------------------------------------------------------------
@@ -568,7 +469,7 @@ static bool load_current_photo(PlaybackManager *pm, SDL_Renderer *renderer) {
     pm->current_meta.height = surf->h;
   }
 
-  pm->current_texture = create_safe_texture_from_surface(
+  pm->current_texture = image_utils_create_safe_texture(
       renderer, surf, 0, 0, &pm->current_tex_w, &pm->current_tex_h);
   SDL_FreeSurface(surf);
 
@@ -699,7 +600,7 @@ static void ensure_grid_page_loaded(PlaybackManager *pm,
     if (!surf) {
       continue;
     }
-    pm->grid_textures[i] = create_safe_texture_from_surface(
+    pm->grid_textures[i] = image_utils_create_safe_texture(
         renderer, surf, 320, 200, &pm->grid_tex_w[i], &pm->grid_tex_h[i]);
     SDL_FreeSurface(surf);
   }
@@ -788,7 +689,7 @@ void playback_manager_start_quick_review(
     SDL_Surface *surf = SDL_CreateRGBSurfaceWithFormatFrom(
         (void *)raw_data, width, height, 24, eff_stride, fmt);
     if (surf) {
-      pm->current_texture = create_safe_texture_from_surface(
+      pm->current_texture = image_utils_create_safe_texture(
           renderer, surf, qr_max_w, qr_max_h, &pm->current_tex_w,
           &pm->current_tex_h);
       SDL_FreeSurface(surf);
@@ -799,7 +700,7 @@ void playback_manager_start_quick_review(
   if (!pm->current_texture) {
     SDL_Surface *surf = IMG_Load(filepath);
     if (surf) {
-      pm->current_texture = create_safe_texture_from_surface(
+      pm->current_texture = image_utils_create_safe_texture(
           renderer, surf, qr_max_w, qr_max_h, &pm->current_tex_w,
           &pm->current_tex_h);
       SDL_FreeSurface(surf);

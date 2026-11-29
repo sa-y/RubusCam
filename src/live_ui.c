@@ -1,11 +1,11 @@
 #include "live_ui.h"
 
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "app_log.h"
+#include "image_utils.h"
 #include "text_renderer.h"
 
 static const int ISO_PRESETS[] = {0, 100, 200, 400, 800, 1600, 3200};
@@ -114,67 +114,6 @@ static const AspectPreset ASPECT_PRESETS[] = {
 static const int ASPECT_PRESET_COUNT =
     (int)(sizeof(ASPECT_PRESETS) / sizeof(ASPECT_PRESETS[0]));
 
-typedef struct DrivePreset {
-  LiveDriveMode mode;
-  const char *name;
-  const char *hud_label;
-  const char *popup_label;
-} DrivePreset;
-
-static const DrivePreset DRIVE_PRESETS[] = {
-    {LIVE_DRIVE_SINGLE, "Single (単写)", "Single", "Single"},
-    {LIVE_DRIVE_TIMER_2S, "Self-Timer 2s (2秒セルフタイマー)", "Timer 2s",
-     "Timer 2s"},
-    {LIVE_DRIVE_TIMER_10S, "Self-Timer 10s (10秒セルフタイマー)", "Timer 10s",
-     "Timer 10s"},
-    {LIVE_DRIVE_BURST, "Burst (連写モード)", "Burst", "Burst"},
-    {LIVE_DRIVE_INTERVAL, "Interval (インターバル撮影)", "Interval",
-     "Interval"},
-    {LIVE_DRIVE_AEB, "AEB (3枚オートブラケティング)", "AEB(3f)", "AEB (3f)"},
-};
-static const int DRIVE_PRESET_COUNT =
-    (int)(sizeof(DRIVE_PRESETS) / sizeof(DRIVE_PRESETS[0]));
-
-typedef struct IntervalSecPreset {
-  int seconds;
-  const char *label;
-} IntervalSecPreset;
-
-static const IntervalSecPreset INTERVAL_SEC_PRESETS[] = {
-    {1, "1s"},     {2, "2s"},     {3, "3s"},     {5, "5s"},
-    {10, "10s"},   {30, "30s"},   {60, "1m"},    {300, "5m"},
-    {600, "10m"},  {1800, "30m"}, {3600, "60m"},
-};
-static const int INTERVAL_SEC_PRESET_COUNT =
-    (int)(sizeof(INTERVAL_SEC_PRESETS) / sizeof(INTERVAL_SEC_PRESETS[0]));
-
-typedef struct IntervalShotPreset {
-  int count; /* 0 = Unlimited */
-  const char *label;
-} IntervalShotPreset;
-
-static const IntervalShotPreset INTERVAL_SHOT_PRESETS[] = {
-    {5, "5f"},     {10, "10f"},   {30, "30f"},     {60, "60f"},
-    {120, "120f"}, {300, "300f"}, {0, "Inf"},
-};
-static const int INTERVAL_SHOT_PRESET_COUNT =
-    (int)(sizeof(INTERVAL_SHOT_PRESETS) / sizeof(INTERVAL_SHOT_PRESETS[0]));
-
-typedef struct AebStepPreset {
-  int ev_steps; /* in 1/3 EV increments */
-  const char *label;
-  const char *desc;
-} AebStepPreset;
-
-static const AebStepPreset AEB_STEP_PRESETS[] = {
-    {1, "+/-0.3 EV", "±0.3 EV (1/3 EV)"},
-    {2, "+/-0.7 EV", "±0.7 EV (2/3 EV)"},
-    {3, "+/-1.0 EV", "±1.0 EV"},
-    {6, "+/-2.0 EV", "±2.0 EV"},
-};
-static const int AEB_STEP_PRESET_COUNT =
-    (int)(sizeof(AEB_STEP_PRESETS) / sizeof(AEB_STEP_PRESETS[0]));
-
 static const int EV_QUICK_STEPS[] = {-6, -3, 0, 3, 6};
 static const int EV_QUICK_STEP_COUNT =
     (int)(sizeof(EV_QUICK_STEPS) / sizeof(EV_QUICK_STEPS[0]));
@@ -183,95 +122,11 @@ static const int KELVIN_QUICK_PRESETS[] = {2800, 4000, 5500, 6500, 8000};
 static const int KELVIN_QUICK_PRESET_COUNT =
     (int)(sizeof(KELVIN_QUICK_PRESETS) / sizeof(KELVIN_QUICK_PRESETS[0]));
 
-static void live_ui_play_beep(LiveUiController *ui, float freq_hz,
-                              int duration_ms, float volume) {
-  if (!ui || ui->audio_dev == 0 || duration_ms <= 0 || freq_hz <= 20.0f) {
-    return;
+static int wrap_index(int idx, int count) {
+  if (count <= 0) {
+    return 0;
   }
-  if (duration_ms > 500) {
-    duration_ms = 500;
-  }
-  const int sample_rate = 44100;
-  int total_samples = (sample_rate * duration_ms) / 1000;
-  if (total_samples <= 0) {
-    return;
-  }
-  int16_t *buf = (int16_t *)malloc((size_t)total_samples * sizeof(int16_t));
-  if (!buf) {
-    return;
-  }
-  int fade_samples = (sample_rate * 5) / 1000; /* 5ms fade in/out */
-  if (fade_samples * 2 > total_samples) {
-    fade_samples = total_samples / 2;
-  }
-  const float two_pi = 6.283185307f;
-  float amp = volume * 28000.0f;
-  for (int i = 0; i < total_samples; ++i) {
-    float env = 1.0f;
-    if (fade_samples > 0) {
-      if (i < fade_samples) {
-        env = (float)i / (float)fade_samples;
-      } else if (i >= total_samples - fade_samples) {
-        env = (float)(total_samples - 1 - i) / (float)fade_samples;
-      }
-    }
-    float s = sinf(two_pi * freq_hz * ((float)i / (float)sample_rate));
-    buf[i] = (int16_t)(s * amp * env);
-  }
-  SDL_QueueAudio((SDL_AudioDeviceID)ui->audio_dev, buf,
-                 (Uint32)((size_t)total_samples * sizeof(int16_t)));
-  free(buf);
-}
-
-static bool live_ui_cancel_active_drive(LiveUiController *ui,
-                                        CameraStream *camera) {
-  if (!ui) {
-    return false;
-  }
-  bool cancelled = false;
-  if (ui->timer_active) {
-    ui->timer_active = false;
-    if (ui->audio_dev != 0) {
-      SDL_ClearQueuedAudio((SDL_AudioDeviceID)ui->audio_dev);
-    }
-    live_ui_play_beep(ui, 440.0f, 80, 0.20f);
-    APP_LOG_INFO("[-] セルフタイマーをキャンセルしました。");
-    cancelled = true;
-  }
-  if (ui->burst_active || ui->burst_held_by_key || ui->burst_held_by_pointer) {
-    ui->burst_active = false;
-    ui->burst_held_by_key = false;
-    ui->burst_keyup_pending = false;
-    ui->burst_held_by_pointer = false;
-    if (camera) {
-      camera_stream_set_burst_mode(camera, false);
-    }
-    APP_LOG_INFO("[-] 連写終了 (計 %d 枚撮影)。", ui->burst_shot_count);
-    cancelled = true;
-  }
-  if (ui->interval_active) {
-    ui->interval_active = false;
-    ui->interval_waiting_capture = false;
-    live_ui_play_beep(ui, 440.0f, 80, 0.20f);
-    APP_LOG_INFO("[-] インターバル撮影を停止しました (計 %d 枚撮影)。",
-                 ui->interval_shots_taken);
-    cancelled = true;
-  }
-  if (ui->aeb_active) {
-    ui->aeb_active = false;
-    ui->aeb_waiting_settle = false;
-    ui->aeb_waiting_capture = false;
-    ui->ev_step_index = ui->aeb_base_ev_step;
-    if (camera) {
-      camera_stream_set_ev(camera, (float)ui->ev_step_index / 3.0f);
-    }
-    live_ui_play_beep(ui, 440.0f, 80, 0.20f);
-    APP_LOG_INFO("[-] オートブラケティング (AEB) を中断し、基準EV (%+.1f) "
-                 "を復元しました。",
-                 (float)ui->ev_step_index / 3.0f);
-    cancelled = true;
-  }
-  return cancelled;
+  return (idx % count + count) % count;
 }
 
 static bool live_btn_hovered(const LiveUiController *ui, const SDL_Rect *r) {
@@ -281,6 +136,19 @@ static bool live_btn_hovered(const LiveUiController *ui, const SDL_Rect *r) {
 static bool live_btn_pressed(const LiveUiController *ui, const SDL_Rect *r) {
   return ui && ui_pointer_pressed(&ui->pointer, r);
 }
+
+static bool live_ui_cancel_active_drive(LiveUiController *ui,
+                                        CameraStream *camera) {
+  if (!ui) {
+    return false;
+  }
+  return drive_controller_cancel(&ui->drive, camera, &ui->audio,
+                                 &ui->ev_step_index);
+}
+
+/* --------------------------------------------------------------------------
+ * Parameter setters
+ * -------------------------------------------------------------------------- */
 
 static void live_ui_step_ev(LiveUiController *ui, CameraStream *camera,
                             int delta) {
@@ -298,8 +166,7 @@ static void live_ui_step_ev(LiveUiController *ui, CameraStream *camera,
 
 static void live_ui_set_iso_index(LiveUiController *ui, CameraStream *camera,
                                   int idx) {
-  ui->iso_preset_index =
-      (idx % ISO_PRESET_COUNT + ISO_PRESET_COUNT) % ISO_PRESET_COUNT;
+  ui->iso_preset_index = wrap_index(idx, ISO_PRESET_COUNT);
   int iso = ISO_PRESETS[ui->iso_preset_index];
   camera_stream_set_iso(camera, iso);
   if (iso == 0) {
@@ -311,9 +178,7 @@ static void live_ui_set_iso_index(LiveUiController *ui, CameraStream *camera,
 
 static void live_ui_set_shutter_index(LiveUiController *ui,
                                       CameraStream *camera, int idx) {
-  ui->shutter_preset_index =
-      (idx % SHUTTER_PRESET_COUNT + SHUTTER_PRESET_COUNT) %
-      SHUTTER_PRESET_COUNT;
+  ui->shutter_preset_index = wrap_index(idx, SHUTTER_PRESET_COUNT);
   int32_t shutter_us = SHUTTER_PRESETS[ui->shutter_preset_index].exposure_us;
   camera_stream_set_shutter_speed(camera, shutter_us);
   APP_LOG_INFO("[-] シャッタースピード: %s",
@@ -322,8 +187,7 @@ static void live_ui_set_shutter_index(LiveUiController *ui,
 
 static void live_ui_set_wb_index(LiveUiController *ui, CameraStream *camera,
                                  int idx) {
-  ui->wb_preset_index =
-      (idx % WB_PRESET_COUNT + WB_PRESET_COUNT) % WB_PRESET_COUNT;
+  ui->wb_preset_index = wrap_index(idx, WB_PRESET_COUNT);
   ui->awb_locked = false;
   CameraWbMode wb_mode = WB_PRESETS[ui->wb_preset_index].mode;
   if (wb_mode == CAMERA_WB_MODE_KELVIN) {
@@ -360,9 +224,7 @@ static void live_ui_toggle_awb_lock(LiveUiController *ui,
 
 static void live_ui_set_metering_index(LiveUiController *ui,
                                        CameraStream *camera, int idx) {
-  ui->metering_preset_index =
-      (idx % METERING_PRESET_COUNT + METERING_PRESET_COUNT) %
-      METERING_PRESET_COUNT;
+  ui->metering_preset_index = wrap_index(idx, METERING_PRESET_COUNT);
   CameraMeteringMode met_mode =
       METERING_PRESETS[ui->metering_preset_index].mode;
   camera_stream_set_metering_mode(camera, met_mode);
@@ -371,65 +233,31 @@ static void live_ui_set_metering_index(LiveUiController *ui,
 }
 
 static void live_ui_set_quality_index(LiveUiController *ui, int idx) {
-  ui->quality_preset_index =
-      (idx % JPEG_QUALITY_PRESET_COUNT + JPEG_QUALITY_PRESET_COUNT) %
-      JPEG_QUALITY_PRESET_COUNT;
+  ui->quality_preset_index = wrap_index(idx, JPEG_QUALITY_PRESET_COUNT);
   APP_LOG_INFO("[-] JPEG保存画質: %s",
                JPEG_QUALITY_PRESETS[ui->quality_preset_index].name);
 }
 
 static void live_ui_set_grid_index(LiveUiController *ui, int idx) {
-  ui->grid_mode_index =
-      (idx % GRID_PRESET_COUNT + GRID_PRESET_COUNT) % GRID_PRESET_COUNT;
+  ui->grid_mode_index = wrap_index(idx, GRID_PRESET_COUNT);
   APP_LOG_INFO("[-] 構図ガイドグリッド: %s",
                GRID_PRESETS[ui->grid_mode_index].name);
 }
 
 static void live_ui_set_aspect_index(LiveUiController *ui, int idx) {
-  ui->aspect_mask_index =
-      (idx % ASPECT_PRESET_COUNT + ASPECT_PRESET_COUNT) % ASPECT_PRESET_COUNT;
+  ui->aspect_mask_index = wrap_index(idx, ASPECT_PRESET_COUNT);
   APP_LOG_INFO("[-] アスペクト比マスク (撮影クロップ連動): %s",
                ASPECT_PRESETS[ui->aspect_mask_index].name);
 }
 
 static void live_ui_set_drive_index(LiveUiController *ui, CameraStream *camera,
                                     int idx) {
-  live_ui_cancel_active_drive(ui, camera);
-  ui->drive_mode_index =
-      (idx % DRIVE_PRESET_COUNT + DRIVE_PRESET_COUNT) % DRIVE_PRESET_COUNT;
-  APP_LOG_INFO("[-] ドライブモード: %s", DRIVE_PRESETS[ui->drive_mode_index].name);
-}
-
-static void live_ui_set_interval_sec_index(LiveUiController *ui, int idx) {
-  ui->interval_sec_index =
-      (idx % INTERVAL_SEC_PRESET_COUNT + INTERVAL_SEC_PRESET_COUNT) %
-      INTERVAL_SEC_PRESET_COUNT;
-  APP_LOG_INFO("[-] インターバル撮影間隔: %s (%d秒)",
-               INTERVAL_SEC_PRESETS[ui->interval_sec_index].label,
-               INTERVAL_SEC_PRESETS[ui->interval_sec_index].seconds);
-}
-
-static void live_ui_set_interval_shots_index(LiveUiController *ui, int idx) {
-  ui->interval_shots_index =
-      (idx % INTERVAL_SHOT_PRESET_COUNT + INTERVAL_SHOT_PRESET_COUNT) %
-      INTERVAL_SHOT_PRESET_COUNT;
-  int cnt = INTERVAL_SHOT_PRESETS[ui->interval_shots_index].count;
-  if (cnt == 0) {
-    APP_LOG_INFO("[-] インターバル総撮影枚数: 無制限 (Inf)");
-  } else {
-    APP_LOG_INFO("[-] インターバル総撮影枚数: %d枚", cnt);
-  }
-}
-
-static void live_ui_set_aeb_step_index(LiveUiController *ui, int idx) {
-  ui->aeb_step_index = (idx % AEB_STEP_PRESET_COUNT + AEB_STEP_PRESET_COUNT) %
-                       AEB_STEP_PRESET_COUNT;
-  APP_LOG_INFO("[-] オートブラケティング (AEB) ステップ幅: %s",
-               AEB_STEP_PRESETS[ui->aeb_step_index].desc);
+  drive_controller_set_mode_index(&ui->drive, camera, &ui->audio,
+                                  &ui->ev_step_index, idx);
 }
 
 static void live_ui_reset_all(LiveUiController *ui, CameraStream *camera) {
-  live_ui_cancel_active_drive(ui, camera);
+  drive_controller_reset(&ui->drive, camera, &ui->audio, &ui->ev_step_index);
   ui->ev_step_index = 0;
   ui->iso_preset_index = 0;
   ui->shutter_preset_index = 0;
@@ -440,10 +268,6 @@ static void live_ui_reset_all(LiveUiController *ui, CameraStream *camera) {
   ui->quality_preset_index = 1;
   ui->grid_mode_index = 0;
   ui->aspect_mask_index = 0;
-  ui->drive_mode_index = 0;
-  ui->interval_sec_index = 3;   /* 5s */
-  ui->interval_shots_index = 2; /* 30 shots */
-  ui->aeb_step_index = 2;       /* +/-1.0 EV */
   ui->active_popup = LIVE_POPUP_NONE;
   ui->af_box_visible = false;
   camera_stream_set_ev(camera, 0.0f);
@@ -460,6 +284,300 @@ static void live_ui_reset_all(LiveUiController *ui, CameraStream *camera) {
                "Grid: Off, Aspect: Native, Drive: Single)",
                JPEG_QUALITY_PRESETS[ui->quality_preset_index].name);
 }
+
+static void live_ui_request_shutter(LiveUiController *ui, CameraStream *camera,
+                                    AsyncSaveQueue *save_queue) {
+  drive_controller_request_shutter(&ui->drive, camera, save_queue, &ui->audio,
+                                   &ui->ev_step_index);
+}
+
+static void live_ui_trigger_af_at(LiveUiController *ui, CameraStream *camera,
+                                  float norm_x, float norm_y) {
+  if (!camera_stream_is_af_supported(camera)) {
+    return;
+  }
+  if (norm_x < 0.0f || norm_y < 0.0f) {
+    ui->af_box_norm_x = 0.5f;
+    ui->af_box_norm_y = 0.5f;
+    camera_stream_trigger_af(camera);
+  } else {
+    ui->af_box_norm_x = norm_x;
+    ui->af_box_norm_y = norm_y;
+    camera_stream_trigger_touch_af(camera, norm_x, norm_y);
+  }
+  ui->af_box_visible = true;
+  ui->af_box_start_ms = SDL_GetTicks();
+}
+
+static void toggle_popup(LiveUiController *ui, LivePopupType type) {
+  if (ui->active_popup == type) {
+    ui->active_popup = LIVE_POPUP_NONE;
+  } else {
+    ui->active_popup = type;
+  }
+}
+
+/* --------------------------------------------------------------------------
+ * Table-driven Left-Column HUD Button Specifications
+ * -------------------------------------------------------------------------- */
+
+typedef struct LiveHudButtonSpec {
+  LiveHudButtonId id;
+  LivePopupType popup_type;
+  void (*format_label)(const LiveUiController *ui,
+                       const CameraExposureStatus *status, char *buf,
+                       size_t buf_size);
+  bool (*is_accent)(const LiveUiController *ui,
+                    const CameraExposureStatus *status);
+  void (*on_click)(LiveUiController *ui, CameraStream *camera);
+  void (*on_step)(LiveUiController *ui, CameraStream *camera, int dir);
+} LiveHudButtonSpec;
+
+static void hud_fmt_ss(const LiveUiController *ui,
+                       const CameraExposureStatus *status, char *buf,
+                       size_t buf_size) {
+  (void)ui;
+  if (status->shutter_us_setting > 0) {
+    char m_ss[24];
+    ui_format_shutter_speed(status->shutter_us_setting, m_ss, sizeof(m_ss));
+    snprintf(buf, buf_size, "SS:%s[M]", m_ss);
+  } else {
+    char a_ss[24];
+    ui_format_shutter_speed(status->actual_exposure_us, a_ss, sizeof(a_ss));
+    snprintf(buf, buf_size, "SS:Auto(%s)", a_ss);
+  }
+}
+
+static bool hud_accent_ss(const LiveUiController *ui,
+                          const CameraExposureStatus *status) {
+  (void)ui;
+  return status->shutter_us_setting > 0;
+}
+
+static void hud_step_ss(LiveUiController *ui, CameraStream *camera, int dir) {
+  live_ui_set_shutter_index(ui, camera, ui->shutter_preset_index + dir);
+}
+
+static void hud_fmt_iso(const LiveUiController *ui,
+                        const CameraExposureStatus *status, char *buf,
+                        size_t buf_size) {
+  (void)ui;
+  if (status->iso_setting > 0) {
+    snprintf(buf, buf_size, "ISO:%d[M]", status->iso_setting);
+  } else {
+    int actual_iso = (int)(status->actual_analogue_gain * 100.0f + 0.5f);
+    if (actual_iso < 100) {
+      actual_iso = 100;
+    }
+    actual_iso = ((actual_iso + 5) / 10) * 10;
+    snprintf(buf, buf_size, "ISO:Auto(%d)", actual_iso);
+  }
+}
+
+static bool hud_accent_iso(const LiveUiController *ui,
+                           const CameraExposureStatus *status) {
+  (void)ui;
+  return status->iso_setting > 0;
+}
+
+static void hud_step_iso(LiveUiController *ui, CameraStream *camera, int dir) {
+  live_ui_set_iso_index(ui, camera, ui->iso_preset_index + dir);
+}
+
+static void hud_fmt_ev(const LiveUiController *ui,
+                       const CameraExposureStatus *status, char *buf,
+                       size_t buf_size) {
+  (void)ui;
+  snprintf(buf, buf_size, "EV:%+.1f", status->ev_compensation);
+}
+
+static bool hud_accent_ev(const LiveUiController *ui,
+                          const CameraExposureStatus *status) {
+  (void)status;
+  return ui->ev_step_index != 0;
+}
+
+static void hud_step_ev(LiveUiController *ui, CameraStream *camera, int dir) {
+  live_ui_step_ev(ui, camera, dir);
+}
+
+static void hud_fmt_wb(const LiveUiController *ui,
+                       const CameraExposureStatus *status, char *buf,
+                       size_t buf_size) {
+  (void)status;
+  snprintf(buf, buf_size, "WB:%s", WB_PRESETS[ui->wb_preset_index].ui_label);
+}
+
+static bool hud_accent_wb(const LiveUiController *ui,
+                          const CameraExposureStatus *status) {
+  (void)status;
+  return ui->wb_preset_index != 0;
+}
+
+static void hud_step_wb(LiveUiController *ui, CameraStream *camera, int dir) {
+  live_ui_set_wb_index(ui, camera, ui->wb_preset_index + dir);
+}
+
+static void hud_fmt_temp(const LiveUiController *ui,
+                         const CameraExposureStatus *status, char *buf,
+                         size_t buf_size) {
+  int disp_k = (WB_PRESETS[ui->wb_preset_index].mode == CAMERA_WB_MODE_KELVIN)
+                   ? ui->wb_kelvin_value
+                   : (status->actual_colour_temp_k > 0
+                          ? ((status->actual_colour_temp_k + 50) / 100) * 100
+                          : 5500);
+  snprintf(buf, buf_size, "K:%dK", disp_k);
+}
+
+static bool hud_accent_temp(const LiveUiController *ui,
+                            const CameraExposureStatus *status) {
+  (void)status;
+  return WB_PRESETS[ui->wb_preset_index].mode == CAMERA_WB_MODE_KELVIN;
+}
+
+static void hud_step_temp(LiveUiController *ui, CameraStream *camera, int dir) {
+  live_ui_set_kelvin(ui, camera, ui->wb_kelvin_value + dir * 500);
+}
+
+static void hud_fmt_lock(const LiveUiController *ui,
+                         const CameraExposureStatus *status, char *buf,
+                         size_t buf_size) {
+  (void)status;
+  snprintf(buf, buf_size, "%s", ui->awb_locked ? "AWB:LOCK" : "AWB:Free");
+}
+
+static bool hud_accent_lock(const LiveUiController *ui,
+                            const CameraExposureStatus *status) {
+  (void)status;
+  return ui->awb_locked;
+}
+
+static void hud_click_lock(LiveUiController *ui, CameraStream *camera) {
+  ui->active_popup = LIVE_POPUP_NONE;
+  live_ui_toggle_awb_lock(ui, camera);
+}
+
+static void hud_step_lock(LiveUiController *ui, CameraStream *camera, int dir) {
+  (void)dir;
+  live_ui_toggle_awb_lock(ui, camera);
+}
+
+static void hud_fmt_met(const LiveUiController *ui,
+                        const CameraExposureStatus *status, char *buf,
+                        size_t buf_size) {
+  (void)status;
+  snprintf(buf, buf_size, "Met:%s",
+           METERING_PRESETS[ui->metering_preset_index].ui_label);
+}
+
+static bool hud_accent_met(const LiveUiController *ui,
+                           const CameraExposureStatus *status) {
+  (void)status;
+  return ui->metering_preset_index != 0;
+}
+
+static void hud_step_met(LiveUiController *ui, CameraStream *camera, int dir) {
+  live_ui_set_metering_index(ui, camera, ui->metering_preset_index + dir);
+}
+
+static void hud_fmt_qual(const LiveUiController *ui,
+                         const CameraExposureStatus *status, char *buf,
+                         size_t buf_size) {
+  (void)status;
+  snprintf(buf, buf_size, "JPG:%s",
+           JPEG_QUALITY_PRESETS[ui->quality_preset_index].hud_label);
+}
+
+static void hud_step_qual(LiveUiController *ui, CameraStream *camera, int dir) {
+  (void)camera;
+  live_ui_set_quality_index(ui, ui->quality_preset_index + dir);
+}
+
+static void hud_fmt_grid(const LiveUiController *ui,
+                         const CameraExposureStatus *status, char *buf,
+                         size_t buf_size) {
+  (void)status;
+  snprintf(buf, buf_size, "Grid:%s", GRID_PRESETS[ui->grid_mode_index].hud_label);
+}
+
+static bool hud_accent_grid(const LiveUiController *ui,
+                            const CameraExposureStatus *status) {
+  (void)status;
+  return ui->grid_mode_index != 0;
+}
+
+static void hud_step_grid(LiveUiController *ui, CameraStream *camera, int dir) {
+  (void)camera;
+  live_ui_set_grid_index(ui, ui->grid_mode_index + dir);
+}
+
+static void hud_fmt_aspect(const LiveUiController *ui,
+                           const CameraExposureStatus *status, char *buf,
+                           size_t buf_size) {
+  (void)status;
+  snprintf(buf, buf_size, "Aspect:%s",
+           ASPECT_PRESETS[ui->aspect_mask_index].hud_label);
+}
+
+static bool hud_accent_aspect(const LiveUiController *ui,
+                              const CameraExposureStatus *status) {
+  (void)status;
+  return ui->aspect_mask_index != 0;
+}
+
+static void hud_step_aspect(LiveUiController *ui, CameraStream *camera,
+                            int dir) {
+  (void)camera;
+  live_ui_set_aspect_index(ui, ui->aspect_mask_index + dir);
+}
+
+static void hud_fmt_drive(const LiveUiController *ui,
+                          const CameraExposureStatus *status, char *buf,
+                          size_t buf_size) {
+  (void)status;
+  snprintf(buf, buf_size, "Drive:%s",
+           drive_controller_get_hud_label(&ui->drive));
+}
+
+static bool hud_accent_drive(const LiveUiController *ui,
+                             const CameraExposureStatus *status) {
+  (void)status;
+  return ui->drive.mode_index != 0;
+}
+
+static void hud_step_drive(LiveUiController *ui, CameraStream *camera,
+                           int dir) {
+  live_ui_set_drive_index(ui, camera, ui->drive.mode_index + dir);
+}
+
+static const LiveHudButtonSpec HUD_BUTTON_SPECS[LIVE_HUD_BTN_COUNT] = {
+    {LIVE_HUD_BTN_SS, LIVE_POPUP_SS, hud_fmt_ss, hud_accent_ss, NULL,
+     hud_step_ss},
+    {LIVE_HUD_BTN_ISO, LIVE_POPUP_ISO, hud_fmt_iso, hud_accent_iso, NULL,
+     hud_step_iso},
+    {LIVE_HUD_BTN_EV, LIVE_POPUP_EV, hud_fmt_ev, hud_accent_ev, NULL,
+     hud_step_ev},
+    {LIVE_HUD_BTN_WB, LIVE_POPUP_WB, hud_fmt_wb, hud_accent_wb, NULL,
+     hud_step_wb},
+    {LIVE_HUD_BTN_TEMP, LIVE_POPUP_TEMP, hud_fmt_temp, hud_accent_temp, NULL,
+     hud_step_temp},
+    {LIVE_HUD_BTN_LOCK, LIVE_POPUP_NONE, hud_fmt_lock, hud_accent_lock,
+     hud_click_lock, hud_step_lock},
+    {LIVE_HUD_BTN_MET, LIVE_POPUP_MET, hud_fmt_met, hud_accent_met, NULL,
+     hud_step_met},
+    {LIVE_HUD_BTN_QUAL, LIVE_POPUP_QUAL, hud_fmt_qual, NULL, NULL,
+     hud_step_qual},
+    {LIVE_HUD_BTN_GRID, LIVE_POPUP_GRID, hud_fmt_grid, hud_accent_grid, NULL,
+     hud_step_grid},
+    {LIVE_HUD_BTN_ASPECT, LIVE_POPUP_ASPECT, hud_fmt_aspect, hud_accent_aspect,
+     NULL, hud_step_aspect},
+    {LIVE_HUD_BTN_DRIVE, LIVE_POPUP_DRIVE, hud_fmt_drive, hud_accent_drive, NULL,
+     hud_step_drive},
+};
+
+/* --------------------------------------------------------------------------
+ * Overlays: Aspect Mask, Composition Grid, Touch AF Reticle, Drive Status
+ * -------------------------------------------------------------------------- */
 
 static void render_aspect_mask(SDL_Renderer *renderer, LiveUiController *ui) {
   if (!renderer || !ui) {
@@ -559,7 +677,7 @@ static void render_composition_grid(SDL_Renderer *renderer,
     draw_guide_line(renderer, frame->x, y1, frame->x + frame->w - 1, y1, fg);
     draw_guide_line(renderer, frame->x, y2, frame->x + frame->w - 1, y2, fg);
   } else if (mode == LIVE_GRID_GOLDEN) {
-    /* Golden ratio conjugate: 1 / (1 + phi) ≈ 0.381966f, phi / (1 + phi) ≈
+    /* Golden ratio conjugate: 1 / (1 + phi) ~= 0.381966f, phi / (1 + phi) ~=
      * 0.618034f */
     SDL_Color fg = {255, 225, 130, 185};
     int x1 = frame->x + (int)((float)frame->w * 0.381966f + 0.5f);
@@ -589,176 +707,6 @@ static void render_composition_grid(SDL_Renderer *renderer,
     draw_guide_line(renderer, cx - 1, cy, cx + 1, cy, fg);
     draw_guide_line(renderer, cx, cy - 1, cx, cy + 1, fg);
   }
-}
-
-static bool live_ui_trigger_single_capture(LiveUiController *ui,
-                                           CameraStream *camera,
-                                           AsyncSaveQueue *save_queue) {
-  if (camera_stream_is_still_pending(camera)) {
-    APP_LOG_INFO("[-] 撮影処理中です...");
-    return false;
-  }
-  if (async_save_queue_get_pending_count(save_queue) >=
-      ASYNC_SAVE_QUEUE_CAPACITY) {
-    APP_LOG_WARN("[警告] 保存キューが満杯です。書き込み完了をお待ちください。");
-    return false;
-  }
-  if (camera_stream_request_still(camera)) {
-    live_ui_play_beep(ui, 1320.0f, 55, 0.25f);
-    return true;
-  }
-  return false;
-}
-
-static void live_ui_start_burst(LiveUiController *ui, CameraStream *camera,
-                                AsyncSaveQueue *save_queue) {
-  if (!ui || !camera || ui->burst_active) {
-    return;
-  }
-  if (async_save_queue_get_pending_count(save_queue) >=
-      ASYNC_SAVE_QUEUE_CAPACITY) {
-    APP_LOG_WARN("[警告] 保存キューが満杯です。書き込み完了をお待ちください。");
-    return;
-  }
-  ui->active_popup = LIVE_POPUP_NONE;
-  ui->burst_active = true;
-  ui->burst_shot_count = 0;
-  camera_stream_set_burst_mode(camera, true);
-  APP_LOG_INFO("[-] 連写モード開始 (シャッター長押し中)...");
-}
-
-static void live_ui_stop_burst(LiveUiController *ui, CameraStream *camera) {
-  if (!ui || !ui->burst_active) {
-    return;
-  }
-  ui->burst_active = false;
-  if (camera) {
-    camera_stream_set_burst_mode(camera, false);
-  }
-  APP_LOG_INFO("[-] 連写モード終了 (計 %d 枚撮影)。", ui->burst_shot_count);
-}
-
-static void live_ui_request_shutter(LiveUiController *ui, CameraStream *camera,
-                                    AsyncSaveQueue *save_queue) {
-  if (!ui || !camera) {
-    return;
-  }
-
-  /* If a timer, interval, or AEB sequence is currently active, pressing
-   * shutter cancels/stops it. */
-  if (ui->timer_active || ui->interval_active || ui->aeb_active) {
-    live_ui_cancel_active_drive(ui, camera);
-    return;
-  }
-
-  LiveDriveMode dmode = DRIVE_PRESETS[ui->drive_mode_index].mode;
-  switch (dmode) {
-  case LIVE_DRIVE_TIMER_2S:
-  case LIVE_DRIVE_TIMER_10S: {
-    uint32_t dur_ms = (dmode == LIVE_DRIVE_TIMER_2S) ? 2000U : 10000U;
-    ui->timer_active = true;
-    ui->timer_duration_ms = dur_ms;
-    ui->timer_start_ms = SDL_GetTicks();
-    ui->timer_last_beep_ms = ui->timer_start_ms;
-    live_ui_play_beep(ui, 880.0f, 70, 0.25f);
-    APP_LOG_INFO("[-] セルフタイマー開始 (%u秒)... "
-                 "[Space/Esc/CANCELで中断]",
-                 dur_ms / 1000U);
-    break;
-  }
-
-  case LIVE_DRIVE_BURST:
-    /* If triggered as a single tap without hold state, take 1 shot */
-    if (!ui->burst_active) {
-      live_ui_trigger_single_capture(ui, camera, save_queue);
-    }
-    break;
-
-  case LIVE_DRIVE_INTERVAL: {
-    int sec = INTERVAL_SEC_PRESETS[ui->interval_sec_index].seconds;
-    int target = INTERVAL_SHOT_PRESETS[ui->interval_shots_index].count;
-    ui->interval_active = true;
-    ui->interval_shots_taken = 0;
-    ui->interval_target_shots = target;
-    ui->interval_step_ms = (uint32_t)sec * 1000U;
-    ui->interval_next_shot_ms = SDL_GetTicks();
-    ui->interval_waiting_capture = false;
-    live_ui_play_beep(ui, 987.77f, 65, 0.25f);
-    if (target > 0) {
-      APP_LOG_INFO("[-] インターバル撮影を開始しました (間隔: %d秒, 総枚数: %d枚)",
-                   sec, target);
-    } else {
-      APP_LOG_INFO("[-] インターバル撮影を開始しました (間隔: %d秒, 枚数: 無制限)",
-                   sec);
-    }
-    break;
-  }
-
-  case LIVE_DRIVE_AEB: {
-    if (camera_stream_is_still_pending(camera) ||
-        async_save_queue_get_pending_count(save_queue) >=
-            ASYNC_SAVE_QUEUE_CAPACITY - 2) {
-      APP_LOG_WARN("[警告] AEB撮影を開始できません (カメラまたは保存キューが処理中"
-                   "です)。");
-      return;
-    }
-    int step = AEB_STEP_PRESETS[ui->aeb_step_index].ev_steps;
-    int base = ui->ev_step_index;
-    int under = base - step;
-    if (under < -9) {
-      under = -9;
-    }
-    int over = base + step;
-    if (over > 9) {
-      over = 9;
-    }
-    ui->aeb_base_ev_step = base;
-    ui->aeb_target_ev_steps[0] = base;
-    ui->aeb_target_ev_steps[1] = under;
-    ui->aeb_target_ev_steps[2] = over;
-    ui->aeb_shot_index = 0;
-    ui->aeb_active = true;
-
-    APP_LOG_INFO("[-] オートブラケティング (AEB) 3枚連続撮影を開始します "
-                 "(1枚目: %+.1f EV, 2枚目: %+.1f EV, 3枚目: %+.1f EV)...",
-                 (float)base / 3.0f, (float)under / 3.0f, (float)over / 3.0f);
-
-    if (camera_stream_request_still(camera)) {
-      ui->aeb_waiting_settle = false;
-      ui->aeb_waiting_capture = true;
-      live_ui_play_beep(ui, 1200.0f, 45, 0.24f);
-    } else {
-      ui->aeb_waiting_settle = true;
-      ui->aeb_waiting_capture = false;
-      ui->aeb_settle_start_seq = camera_stream_get_frame_sequence(camera);
-      ui->aeb_settle_start_ms = SDL_GetTicks();
-    }
-    break;
-  }
-
-  case LIVE_DRIVE_SINGLE:
-  default:
-    live_ui_trigger_single_capture(ui, camera, save_queue);
-    break;
-  }
-}
-
-static void live_ui_trigger_af_at(LiveUiController *ui, CameraStream *camera,
-                                  float norm_x, float norm_y) {
-  if (!camera_stream_is_af_supported(camera)) {
-    return;
-  }
-  if (norm_x < 0.0f || norm_y < 0.0f) {
-    ui->af_box_norm_x = 0.5f;
-    ui->af_box_norm_y = 0.5f;
-    camera_stream_trigger_af(camera);
-  } else {
-    ui->af_box_norm_x = norm_x;
-    ui->af_box_norm_y = norm_y;
-    camera_stream_trigger_touch_af(camera, norm_x, norm_y);
-  }
-  ui->af_box_visible = true;
-  ui->af_box_start_ms = SDL_GetTicks();
 }
 
 static void render_af_reticle(SDL_Renderer *renderer, LiveUiController *ui,
@@ -808,6 +756,7 @@ static void render_drive_status_overlay(SDL_Renderer *renderer,
     return;
   }
 
+  const DriveController *dc = &ui->drive;
   const SDL_Rect *frame = (ui->active_frame_rect.w > 0 &&
                            ui->active_frame_rect.h > 0)
                               ? &ui->active_frame_rect
@@ -819,10 +768,10 @@ static void render_drive_status_overlay(SDL_Renderer *renderer,
   uint32_t now = SDL_GetTicks();
 
   /* 1. Self-Timer Countdown Center Overlay */
-  if (ui->timer_active) {
-    uint32_t elapsed = now - ui->timer_start_ms;
+  if (dc->timer_active) {
+    uint32_t elapsed = now - dc->timer_start_ms;
     uint32_t rem_ms =
-        (elapsed < ui->timer_duration_ms) ? (ui->timer_duration_ms - elapsed) : 0;
+        (elapsed < dc->timer_duration_ms) ? (dc->timer_duration_ms - elapsed) : 0;
     uint32_t rem_sec = (rem_ms + 999U) / 1000U;
     if (rem_sec < 1U) {
       rem_sec = 1U;
@@ -849,7 +798,7 @@ static void render_drive_status_overlay(SDL_Renderer *renderer,
     SDL_RenderFillRect(renderer, &led_rect);
 
     char hdr[48];
-    snprintf(hdr, sizeof(hdr), "SELF-TIMER (%us)", ui->timer_duration_ms / 1000U);
+    snprintf(hdr, sizeof(hdr), "SELF-TIMER (%us)", dc->timer_duration_ms / 1000U);
     SDL_Color hdr_col = {255, 225, 120, 255};
     text_renderer_draw_text(renderer, hdr, panel.x + 36, panel.y + 10, hdr_col,
                             NULL, NULL);
@@ -873,8 +822,8 @@ static void render_drive_status_overlay(SDL_Renderer *renderer,
     SDL_SetRenderDrawColor(renderer, 40, 48, 62, 230);
     SDL_RenderFillRect(renderer, &bar_bg);
 
-    float ratio = (ui->timer_duration_ms > 0)
-                      ? ((float)rem_ms / (float)ui->timer_duration_ms)
+    float ratio = (dc->timer_duration_ms > 0)
+                      ? ((float)rem_ms / (float)dc->timer_duration_ms)
                       : 0.0f;
     if (ratio < 0.0f) {
       ratio = 0.0f;
@@ -898,34 +847,38 @@ static void render_drive_status_overlay(SDL_Renderer *renderer,
   SDL_Color bg = {18, 24, 34, 230};
   SDL_Color bd = {90, 220, 255, 245};
 
-  if (ui->burst_active) {
+  if (dc->burst_active) {
     snprintf(status_msg, sizeof(status_msg), "BURST SHOOTING: %d shots",
-             ui->burst_shot_count);
+             dc->burst_shot_count);
     fg = (SDL_Color){255, 240, 240, 255};
     bg = (SDL_Color){150, 24, 32, 235};
     bd = (SDL_Color){255, 120, 120, 255};
-  } else if (ui->interval_active) {
+  } else if (dc->interval_active) {
     uint32_t next_s = 0;
-    if (!ui->interval_waiting_capture &&
-        !SDL_TICKS_PASSED(now, ui->interval_next_shot_ms)) {
-      next_s = (ui->interval_next_shot_ms - now + 999U) / 1000U;
+    if (!dc->interval_waiting_capture &&
+        !SDL_TICKS_PASSED(now, dc->interval_next_shot_ms)) {
+      next_s = (dc->interval_next_shot_ms - now + 999U) / 1000U;
     }
-    if (ui->interval_target_shots > 0) {
+    if (dc->interval_target_shots > 0) {
       snprintf(status_msg, sizeof(status_msg),
-               "INTERVAL: %d / %d shots (Next: %us)", ui->interval_shots_taken,
-               ui->interval_target_shots, next_s);
+               "INTERVAL: %d / %d shots (Next: %us)", dc->interval_shots_taken,
+               dc->interval_target_shots, next_s);
     } else {
       snprintf(status_msg, sizeof(status_msg),
-               "INTERVAL: %d / Inf shots (Next: %us)", ui->interval_shots_taken,
+               "INTERVAL: %d / Inf shots (Next: %us)", dc->interval_shots_taken,
                next_s);
     }
     fg = (SDL_Color){230, 255, 235, 255};
     bg = (SDL_Color){18, 95, 48, 235};
     bd = (SDL_Color){100, 245, 140, 250};
-  } else if (ui->aeb_active) {
-    float cur_ev = (float)ui->aeb_target_ev_steps[ui->aeb_shot_index] / 3.0f;
+  } else if (dc->aeb_active) {
+    int idx = dc->aeb_shot_index;
+    if (idx < 0 || idx > 2) {
+      idx = 0;
+    }
+    float cur_ev = (float)dc->aeb_target_ev_steps[idx] / 3.0f;
     snprintf(status_msg, sizeof(status_msg), "AEB BRACKETING: %d / 3 (%+.1f EV)",
-             ui->aeb_shot_index + 1, cur_ev);
+             idx + 1, cur_ev);
     fg = (SDL_Color){255, 240, 130, 255};
     bg = (SDL_Color){95, 65, 10, 235};
     bd = (SDL_Color){255, 205, 55, 250};
@@ -943,6 +896,10 @@ static void render_drive_status_overlay(SDL_Renderer *renderer,
     text_renderer_draw_badge(renderer, status_msg, bx, by, fg, bg, bd, NULL);
   }
 }
+
+/* --------------------------------------------------------------------------
+ * Table-driven Live View Popups
+ * -------------------------------------------------------------------------- */
 
 typedef struct {
   char label[48];
@@ -1009,6 +966,429 @@ static bool popup_add_sub_option(LiveUiController *ui, PopupItemList *list,
   return true;
 }
 
+typedef struct PresetPopupDesc {
+  int (*get_count)(void);
+  void (*format_option)(int idx, char *buf, size_t buf_size);
+  bool (*is_selected)(const LiveUiController *ui, int idx);
+  void (*on_select)(LiveUiController *ui, CameraStream *camera, int idx);
+  int min_w;
+} PresetPopupDesc;
+
+typedef struct LivePopupSpec {
+  LivePopupType type;
+  const char *title;
+  LiveHudButtonId anchor_hud_id;
+  const PresetPopupDesc *preset_desc;
+  void (*build_custom)(LiveUiController *ui, PopupItemList *list);
+  bool (*click_custom)(LiveUiController *ui, CameraStream *camera, int sx,
+                       int sy, int x, int y);
+} LivePopupSpec;
+
+/* Simple preset popup callbacks */
+static int ss_popup_count(void) { return SHUTTER_PRESET_COUNT; }
+static void ss_popup_fmt(int idx, char *buf, size_t buf_size) {
+  snprintf(buf, buf_size, "%s", SHUTTER_PRESETS[idx].label);
+}
+static bool ss_popup_sel(const LiveUiController *ui, int idx) {
+  return ui->shutter_preset_index == idx;
+}
+static void ss_popup_select(LiveUiController *ui, CameraStream *camera,
+                            int idx) {
+  live_ui_set_shutter_index(ui, camera, idx);
+}
+
+static int iso_popup_count(void) { return ISO_PRESET_COUNT; }
+static void iso_popup_fmt(int idx, char *buf, size_t buf_size) {
+  if (ISO_PRESETS[idx] == 0) {
+    snprintf(buf, buf_size, "Auto");
+  } else {
+    snprintf(buf, buf_size, "ISO %d", ISO_PRESETS[idx]);
+  }
+}
+static bool iso_popup_sel(const LiveUiController *ui, int idx) {
+  return ui->iso_preset_index == idx;
+}
+static void iso_popup_select(LiveUiController *ui, CameraStream *camera,
+                             int idx) {
+  live_ui_set_iso_index(ui, camera, idx);
+}
+
+static int wb_popup_count(void) { return WB_PRESET_COUNT; }
+static void wb_popup_fmt(int idx, char *buf, size_t buf_size) {
+  snprintf(buf, buf_size, "%s", WB_PRESETS[idx].ui_label);
+}
+static bool wb_popup_sel(const LiveUiController *ui, int idx) {
+  return ui->wb_preset_index == idx && !ui->awb_locked;
+}
+static void wb_popup_select(LiveUiController *ui, CameraStream *camera,
+                            int idx) {
+  live_ui_set_wb_index(ui, camera, idx);
+}
+
+static int met_popup_count(void) { return METERING_PRESET_COUNT; }
+static void met_popup_fmt(int idx, char *buf, size_t buf_size) {
+  snprintf(buf, buf_size, "%s", METERING_PRESETS[idx].ui_label);
+}
+static bool met_popup_sel(const LiveUiController *ui, int idx) {
+  return ui->metering_preset_index == idx;
+}
+static void met_popup_select(LiveUiController *ui, CameraStream *camera,
+                             int idx) {
+  live_ui_set_metering_index(ui, camera, idx);
+}
+
+static int qual_popup_count(void) { return JPEG_QUALITY_PRESET_COUNT; }
+static void qual_popup_fmt(int idx, char *buf, size_t buf_size) {
+  snprintf(buf, buf_size, "%s", JPEG_QUALITY_PRESETS[idx].name);
+}
+static bool qual_popup_sel(const LiveUiController *ui, int idx) {
+  return ui->quality_preset_index == idx;
+}
+static void qual_popup_select(LiveUiController *ui, CameraStream *camera,
+                              int idx) {
+  (void)camera;
+  live_ui_set_quality_index(ui, idx);
+}
+
+static int grid_popup_count(void) { return GRID_PRESET_COUNT; }
+static void grid_popup_fmt(int idx, char *buf, size_t buf_size) {
+  snprintf(buf, buf_size, "%s", GRID_PRESETS[idx].popup_label);
+}
+static bool grid_popup_sel(const LiveUiController *ui, int idx) {
+  return ui->grid_mode_index == idx;
+}
+static void grid_popup_select(LiveUiController *ui, CameraStream *camera,
+                              int idx) {
+  (void)camera;
+  live_ui_set_grid_index(ui, idx);
+}
+
+static int aspect_popup_count(void) { return ASPECT_PRESET_COUNT; }
+static void aspect_popup_fmt(int idx, char *buf, size_t buf_size) {
+  snprintf(buf, buf_size, "%s", ASPECT_PRESETS[idx].popup_label);
+}
+static bool aspect_popup_sel(const LiveUiController *ui, int idx) {
+  return ui->aspect_mask_index == idx;
+}
+static void aspect_popup_select(LiveUiController *ui, CameraStream *camera,
+                                int idx) {
+  (void)camera;
+  live_ui_set_aspect_index(ui, idx);
+}
+
+static const PresetPopupDesc POPUP_DESC_SS = {ss_popup_count, ss_popup_fmt,
+                                            ss_popup_sel, ss_popup_select, 88};
+static const PresetPopupDesc POPUP_DESC_ISO = {
+    iso_popup_count, iso_popup_fmt, iso_popup_sel, iso_popup_select, 86};
+static const PresetPopupDesc POPUP_DESC_WB = {wb_popup_count, wb_popup_fmt,
+                                            wb_popup_sel, wb_popup_select, 90};
+static const PresetPopupDesc POPUP_DESC_MET = {
+    met_popup_count, met_popup_fmt, met_popup_sel, met_popup_select, 116};
+static const PresetPopupDesc POPUP_DESC_QUAL = {
+    qual_popup_count, qual_popup_fmt, qual_popup_sel, qual_popup_select, 136};
+static const PresetPopupDesc POPUP_DESC_GRID = {
+    grid_popup_count, grid_popup_fmt, grid_popup_sel, grid_popup_select, 104};
+static const PresetPopupDesc POPUP_DESC_ASPECT = {
+    aspect_popup_count, aspect_popup_fmt, aspect_popup_sel, aspect_popup_select,
+    96};
+
+/* Custom popup builders and click handlers (EV, TEMP, DRIVE) */
+static void popup_build_ev(LiveUiController *ui, PopupItemList *list) {
+  popup_items_add(list, "- 1/3 EV", 96, UI_BTN_STYLE_DEFAULT,
+                  &ui->popup_btn_minus, false);
+  char reset_lbl[48];
+  snprintf(reset_lbl, sizeof(reset_lbl), "Reset 0.0 (Now: %+.1f)",
+           (float)ui->ev_step_index / 3.0f);
+  popup_items_add(list, reset_lbl, 172,
+                  ui->ev_step_index == 0 ? UI_BTN_STYLE_ACTIVE
+                                         : UI_BTN_STYLE_DEFAULT,
+                  &ui->popup_btn_reset, false);
+  popup_items_add(list, "+ 1/3 EV", 96, UI_BTN_STYLE_DEFAULT,
+                  &ui->popup_btn_plus, false);
+
+  for (int i = 0; i < EV_QUICK_STEP_COUNT; ++i) {
+    char lbl[48];
+    snprintf(lbl, sizeof(lbl), "%+d.0 EV", EV_QUICK_STEPS[i] / 3);
+    popup_add_option(ui, list, lbl, 76,
+                     (ui->ev_step_index == EV_QUICK_STEPS[i])
+                         ? UI_BTN_STYLE_ACTIVE
+                         : UI_BTN_STYLE_DEFAULT,
+                     (i == 0));
+  }
+}
+
+static bool popup_click_ev(LiveUiController *ui, CameraStream *camera, int sx,
+                           int sy, int x, int y) {
+  if (ui_rect_clicked(&ui->popup_btn_minus, sx, sy, x, y)) {
+    live_ui_step_ev(ui, camera, -1);
+    return true;
+  }
+  if (ui_rect_clicked(&ui->popup_btn_plus, sx, sy, x, y)) {
+    live_ui_step_ev(ui, camera, 1);
+    return true;
+  }
+  if (ui_rect_clicked(&ui->popup_btn_reset, sx, sy, x, y)) {
+    ui->ev_step_index = 0;
+    camera_stream_set_ev(camera, 0.0f);
+    APP_LOG_INFO("[-] 露出補正 (EV): +0.00 EV");
+    return true;
+  }
+  int ev_opt_limit = ui->popup_opt_count;
+  if (ev_opt_limit > EV_QUICK_STEP_COUNT) {
+    ev_opt_limit = EV_QUICK_STEP_COUNT;
+  }
+  if (ev_opt_limit > LIVE_POPUP_MAX_OPTIONS) {
+    ev_opt_limit = LIVE_POPUP_MAX_OPTIONS;
+  }
+  for (int i = 0; i < ev_opt_limit; ++i) {
+    if (ui_rect_clicked(&ui->popup_opt_rects[i], sx, sy, x, y)) {
+      ui->ev_step_index = EV_QUICK_STEPS[i];
+      camera_stream_set_ev(camera, (float)ui->ev_step_index / 3.0f);
+      APP_LOG_INFO("[-] 露出補正 (EV): %+.2f EV",
+                   (float)ui->ev_step_index / 3.0f);
+      return true;
+    }
+  }
+  return false;
+}
+
+static void popup_build_temp(LiveUiController *ui, PopupItemList *list) {
+  popup_items_add(list, "- 500K", 92, UI_BTN_STYLE_DEFAULT,
+                  &ui->popup_btn_minus, false);
+  char reset_lbl[48];
+  snprintf(reset_lbl, sizeof(reset_lbl), "5500K (Now: %dK)",
+           ui->wb_kelvin_value);
+  popup_items_add(list, reset_lbl, 168,
+                  ui->wb_kelvin_value == 5500 ? UI_BTN_STYLE_ACTIVE
+                                              : UI_BTN_STYLE_DEFAULT,
+                  &ui->popup_btn_reset, false);
+  popup_items_add(list, "+ 500K", 92, UI_BTN_STYLE_DEFAULT,
+                  &ui->popup_btn_plus, false);
+
+  for (int i = 0; i < KELVIN_QUICK_PRESET_COUNT; ++i) {
+    char lbl[48];
+    snprintf(lbl, sizeof(lbl), "%dK", KELVIN_QUICK_PRESETS[i]);
+    popup_add_option(
+        ui, list, lbl, 76,
+        (WB_PRESETS[ui->wb_preset_index].mode == CAMERA_WB_MODE_KELVIN &&
+         ui->wb_kelvin_value == KELVIN_QUICK_PRESETS[i])
+            ? UI_BTN_STYLE_ACTIVE
+            : UI_BTN_STYLE_DEFAULT,
+        (i == 0));
+  }
+}
+
+static bool popup_click_temp(LiveUiController *ui, CameraStream *camera, int sx,
+                             int sy, int x, int y) {
+  if (ui_rect_clicked(&ui->popup_btn_minus, sx, sy, x, y)) {
+    live_ui_set_kelvin(ui, camera, ui->wb_kelvin_value - 500);
+    return true;
+  }
+  if (ui_rect_clicked(&ui->popup_btn_plus, sx, sy, x, y)) {
+    live_ui_set_kelvin(ui, camera, ui->wb_kelvin_value + 500);
+    return true;
+  }
+  if (ui_rect_clicked(&ui->popup_btn_reset, sx, sy, x, y)) {
+    live_ui_set_kelvin(ui, camera, 5500);
+    return true;
+  }
+  int k_opt_limit = ui->popup_opt_count;
+  if (k_opt_limit > KELVIN_QUICK_PRESET_COUNT) {
+    k_opt_limit = KELVIN_QUICK_PRESET_COUNT;
+  }
+  if (k_opt_limit > LIVE_POPUP_MAX_OPTIONS) {
+    k_opt_limit = LIVE_POPUP_MAX_OPTIONS;
+  }
+  for (int i = 0; i < k_opt_limit; ++i) {
+    if (ui_rect_clicked(&ui->popup_opt_rects[i], sx, sy, x, y)) {
+      live_ui_set_kelvin(ui, camera, KELVIN_QUICK_PRESETS[i]);
+      return true;
+    }
+  }
+  return false;
+}
+
+static void popup_build_drive(LiveUiController *ui, PopupItemList *list) {
+  int drv_count = drive_preset_count();
+  for (int i = 0; i < drv_count; ++i) {
+    const DrivePreset *p = drive_preset_get(i);
+    popup_add_option(ui, list, p->popup_label, 92,
+                     (ui->drive.mode_index == i) ? UI_BTN_STYLE_ACTIVE
+                                                 : UI_BTN_STYLE_DEFAULT,
+                     false);
+  }
+
+  LiveDriveMode dmode = drive_controller_get_mode(&ui->drive);
+  if (dmode == LIVE_DRIVE_INTERVAL) {
+    popup_items_add(list, "Intvl -", 84, UI_BTN_STYLE_DEFAULT,
+                    &ui->popup_btn_minus, true);
+    char ir_lbl[48];
+    snprintf(ir_lbl, sizeof(ir_lbl), "Interval: %s",
+             drive_interval_sec_preset_get(ui->drive.interval_sec_index)->label);
+    popup_items_add(list, ir_lbl, 148, UI_BTN_STYLE_ACCENT,
+                    &ui->popup_btn_reset, false);
+    popup_items_add(list, "Intvl +", 84, UI_BTN_STYLE_DEFAULT,
+                    &ui->popup_btn_plus, false);
+
+    popup_items_add(list, "Shots -", 84, UI_BTN_STYLE_DEFAULT,
+                    &ui->popup_sub_minus, true);
+    char sr_lbl[48];
+    int scnt =
+        drive_interval_shot_preset_get(ui->drive.interval_shots_index)->count;
+    if (scnt == 0) {
+      snprintf(sr_lbl, sizeof(sr_lbl), "Shots: Inf (Unlimited)");
+    } else {
+      snprintf(sr_lbl, sizeof(sr_lbl), "Shots: %d frames", scnt);
+    }
+    popup_items_add(list, sr_lbl, 148, UI_BTN_STYLE_ACCENT,
+                    &ui->popup_sub_reset, false);
+    popup_items_add(list, "Shots +", 84, UI_BTN_STYLE_DEFAULT,
+                    &ui->popup_sub_plus, false);
+  } else if (dmode == LIVE_DRIVE_AEB) {
+    int aeb_count = drive_aeb_step_preset_count();
+    for (int i = 0; i < aeb_count; ++i) {
+      char lbl[48];
+      snprintf(lbl, sizeof(lbl), "Step %s",
+               drive_aeb_step_preset_get(i)->label);
+      popup_add_sub_option(ui, list, lbl, 112,
+                           (ui->drive.aeb_step_index == i)
+                               ? UI_BTN_STYLE_ACCENT
+                               : UI_BTN_STYLE_DEFAULT,
+                           (i == 0));
+    }
+  }
+}
+
+static bool popup_click_drive(LiveUiController *ui, CameraStream *camera,
+                              int sx, int sy, int x, int y) {
+  int drv_opt_limit = ui->popup_opt_count;
+  if (drv_opt_limit > LIVE_POPUP_MAX_OPTIONS) {
+    drv_opt_limit = LIVE_POPUP_MAX_OPTIONS;
+  }
+  for (int i = 0; i < drv_opt_limit; ++i) {
+    if (ui_rect_clicked(&ui->popup_opt_rects[i], sx, sy, x, y)) {
+      live_ui_set_drive_index(ui, camera, i);
+      return true;
+    }
+  }
+  LiveDriveMode dmode = drive_controller_get_mode(&ui->drive);
+  if (dmode == LIVE_DRIVE_INTERVAL) {
+    if (ui_rect_clicked(&ui->popup_btn_minus, sx, sy, x, y)) {
+      drive_controller_set_interval_sec_index(&ui->drive,
+                                              ui->drive.interval_sec_index - 1);
+      return true;
+    }
+    if (ui_rect_clicked(&ui->popup_btn_plus, sx, sy, x, y)) {
+      drive_controller_set_interval_sec_index(&ui->drive,
+                                              ui->drive.interval_sec_index + 1);
+      return true;
+    }
+    if (ui_rect_clicked(&ui->popup_btn_reset, sx, sy, x, y)) {
+      drive_controller_set_interval_sec_index(&ui->drive, 3); /* Default 5s */
+      return true;
+    }
+    if (ui_rect_clicked(&ui->popup_sub_minus, sx, sy, x, y)) {
+      drive_controller_set_interval_shots_index(
+          &ui->drive, ui->drive.interval_shots_index - 1);
+      return true;
+    }
+    if (ui_rect_clicked(&ui->popup_sub_plus, sx, sy, x, y)) {
+      drive_controller_set_interval_shots_index(
+          &ui->drive, ui->drive.interval_shots_index + 1);
+      return true;
+    }
+    if (ui_rect_clicked(&ui->popup_sub_reset, sx, sy, x, y)) {
+      drive_controller_set_interval_shots_index(&ui->drive,
+                                                2); /* Default 30 shots */
+      return true;
+    }
+  } else if (dmode == LIVE_DRIVE_AEB) {
+    int sub_limit = ui->popup_sub_count;
+    if (sub_limit > LIVE_POPUP_MAX_SUB_OPTIONS) {
+      sub_limit = LIVE_POPUP_MAX_SUB_OPTIONS;
+    }
+    for (int i = 0; i < sub_limit; ++i) {
+      if (ui_rect_clicked(&ui->popup_sub_rects[i], sx, sy, x, y)) {
+        drive_controller_set_aeb_step_index(&ui->drive, i);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static const LivePopupSpec POPUP_SPECS[] = {
+    {LIVE_POPUP_SS, "Shutter Speed [S / Left / Right]", LIVE_HUD_BTN_SS,
+     &POPUP_DESC_SS, NULL, NULL},
+    {LIVE_POPUP_ISO, "ISO Sensitivity [I]", LIVE_HUD_BTN_ISO, &POPUP_DESC_ISO,
+     NULL, NULL},
+    {LIVE_POPUP_EV, "Exposure Compensation (EV) [Up / Down]", LIVE_HUD_BTN_EV,
+     NULL, popup_build_ev, popup_click_ev},
+    {LIVE_POPUP_WB, "White Balance Mode [W]", LIVE_HUD_BTN_WB, &POPUP_DESC_WB,
+     NULL, NULL},
+    {LIVE_POPUP_TEMP, "Color Temperature (Kelvin) [K]", LIVE_HUD_BTN_TEMP, NULL,
+     popup_build_temp, popup_click_temp},
+    {LIVE_POPUP_MET, "AE Metering Mode [M]", LIVE_HUD_BTN_MET, &POPUP_DESC_MET,
+     NULL, NULL},
+    {LIVE_POPUP_QUAL, "JPEG Quality [J]", LIVE_HUD_BTN_QUAL, &POPUP_DESC_QUAL,
+     NULL, NULL},
+    {LIVE_POPUP_GRID, "Composition Guide Grid [G]", LIVE_HUD_BTN_GRID,
+     &POPUP_DESC_GRID, NULL, NULL},
+    {LIVE_POPUP_ASPECT, "Aspect Ratio (Mask & Crop) [A]", LIVE_HUD_BTN_ASPECT,
+     &POPUP_DESC_ASPECT, NULL, NULL},
+    {LIVE_POPUP_DRIVE, "Drive Mode [D]", LIVE_HUD_BTN_DRIVE, NULL,
+     popup_build_drive, popup_click_drive},
+};
+static const int POPUP_SPEC_COUNT =
+    (int)(sizeof(POPUP_SPECS) / sizeof(POPUP_SPECS[0]));
+
+static const LivePopupSpec *find_popup_spec(LivePopupType type) {
+  for (int i = 0; i < POPUP_SPEC_COUNT; ++i) {
+    if (POPUP_SPECS[i].type == type) {
+      return &POPUP_SPECS[i];
+    }
+  }
+  return NULL;
+}
+
+static void popup_build_preset_list(LiveUiController *ui,
+                                    const PresetPopupDesc *desc,
+                                    PopupItemList *list) {
+  int count = desc->get_count();
+  for (int i = 0; i < count; ++i) {
+    char lbl[48];
+    desc->format_option(i, lbl, sizeof(lbl));
+    popup_add_option(ui, list, lbl, desc->min_w,
+                     desc->is_selected(ui, i) ? UI_BTN_STYLE_ACTIVE
+                                              : UI_BTN_STYLE_DEFAULT,
+                     false);
+  }
+}
+
+static bool handle_popup_click(LiveUiController *ui, CameraStream *camera,
+                               int sx, int sy, int x, int y) {
+  const LivePopupSpec *spec = find_popup_spec(ui->active_popup);
+  if (!spec) {
+    return false;
+  }
+  if (spec->click_custom) {
+    return spec->click_custom(ui, camera, sx, sy, x, y);
+  }
+  if (spec->preset_desc) {
+    int opt_limit = ui->popup_opt_count;
+    if (opt_limit > LIVE_POPUP_MAX_OPTIONS) {
+      opt_limit = LIVE_POPUP_MAX_OPTIONS;
+    }
+    for (int i = 0; i < opt_limit; ++i) {
+      if (ui_rect_clicked(&ui->popup_opt_rects[i], sx, sy, x, y)) {
+        spec->preset_desc->on_select(ui, camera, i);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 static int calc_button_width(const char *text, int min_w) {
   int tw = 0;
   int th = 0;
@@ -1032,7 +1412,8 @@ static void render_live_popup(SDL_Renderer *renderer, LiveUiController *ui,
   ui->popup_sub_count = 0;
   ui->popup_opt_count = 0;
 
-  if (ui->active_popup == LIVE_POPUP_NONE) {
+  const LivePopupSpec *spec = find_popup_spec(ui->active_popup);
+  if (!spec) {
     for (int i = 0; i < LIVE_POPUP_MAX_OPTIONS; ++i) {
       ui->popup_opt_rects[i] = (SDL_Rect){0, 0, 0, 0};
     }
@@ -1042,17 +1423,11 @@ static void render_live_popup(SDL_Renderer *renderer, LiveUiController *ui,
     return;
   }
 
-  /* Determine right edge of the left vertical settings column across all 11
+  /* Determine right edge of the left vertical settings column across all HUD
    * buttons */
-  const SDL_Rect *left_btns[11] = {
-      &ui->hud_btn_ss,     &ui->hud_btn_iso,   &ui->hud_btn_ev,
-      &ui->hud_btn_wb,     &ui->hud_btn_temp,  &ui->hud_btn_lock,
-      &ui->hud_btn_met,    &ui->hud_btn_qual,  &ui->hud_btn_grid,
-      &ui->hud_btn_aspect, &ui->hud_btn_drive,
-  };
   int left_col_right = 152;
-  for (int i = 0; i < 11; ++i) {
-    int r_edge = left_btns[i]->x + left_btns[i]->w;
+  for (int i = 0; i < LIVE_HUD_BTN_COUNT; ++i) {
+    int r_edge = ui->hud_btn_rects[i].x + ui->hud_btn_rects[i].w;
     if (r_edge > left_col_right) {
       left_col_right = r_edge;
     }
@@ -1069,202 +1444,20 @@ static void render_live_popup(SDL_Renderer *renderer, LiveUiController *ui,
     max_panel_w = 300;
   }
 
-  const char *title = "";
+  const char *title = spec->title;
   int anchor_y = 56;
-  switch (ui->active_popup) {
-  case LIVE_POPUP_SS:
-    title = "Shutter Speed [S / Left / Right]";
-    anchor_y = ui->hud_btn_ss.y;
-    break;
-  case LIVE_POPUP_ISO:
-    title = "ISO Sensitivity [I]";
-    anchor_y = ui->hud_btn_iso.y;
-    break;
-  case LIVE_POPUP_EV:
-    title = "Exposure Compensation (EV) [Up / Down]";
-    anchor_y = ui->hud_btn_ev.y;
-    break;
-  case LIVE_POPUP_WB:
-    title = "White Balance Mode [W]";
-    anchor_y = ui->hud_btn_wb.y;
-    break;
-  case LIVE_POPUP_TEMP:
-    title = "Color Temperature (Kelvin) [K]";
-    anchor_y = ui->hud_btn_temp.y;
-    break;
-  case LIVE_POPUP_MET:
-    title = "AE Metering Mode [M]";
-    anchor_y = ui->hud_btn_met.y;
-    break;
-  case LIVE_POPUP_QUAL:
-    title = "JPEG Quality [J]";
-    anchor_y = ui->hud_btn_qual.y;
-    break;
-  case LIVE_POPUP_GRID:
-    title = "Composition Guide Grid [G]";
-    anchor_y = ui->hud_btn_grid.y;
-    break;
-  case LIVE_POPUP_ASPECT:
-    title = "Aspect Ratio (Mask & Crop) [A]";
-    anchor_y = ui->hud_btn_aspect.y;
-    break;
-  case LIVE_POPUP_DRIVE:
-    title = "Drive Mode [D]";
-    anchor_y = ui->hud_btn_drive.y > 0 ? ui->hud_btn_drive.y : 56;
-    break;
-  default:
-    break;
+  if (spec->anchor_hud_id >= 0 && spec->anchor_hud_id < LIVE_HUD_BTN_COUNT &&
+      ui->hud_btn_rects[spec->anchor_hud_id].y > 0) {
+    anchor_y = ui->hud_btn_rects[spec->anchor_hud_id].y;
   }
 
   /* Build list of buttons for the active popup */
   PopupItemList list;
   list.count = 0;
-
-  if (ui->active_popup == LIVE_POPUP_ISO) {
-    for (int i = 0; i < ISO_PRESET_COUNT; ++i) {
-      char lbl[48];
-      if (ISO_PRESETS[i] == 0) {
-        snprintf(lbl, sizeof(lbl), "Auto");
-      } else {
-        snprintf(lbl, sizeof(lbl), "ISO %d", ISO_PRESETS[i]);
-      }
-      popup_add_option(ui, &list, lbl, 86,
-                       (ui->iso_preset_index == i) ? UI_BTN_STYLE_ACTIVE
-                                                   : UI_BTN_STYLE_DEFAULT,
-                       false);
-    }
-  } else if (ui->active_popup == LIVE_POPUP_WB) {
-    for (int i = 0; i < WB_PRESET_COUNT; ++i) {
-      popup_add_option(ui, &list, WB_PRESETS[i].ui_label, 90,
-                       (ui->wb_preset_index == i && !ui->awb_locked)
-                           ? UI_BTN_STYLE_ACTIVE
-                           : UI_BTN_STYLE_DEFAULT,
-                       false);
-    }
-  } else if (ui->active_popup == LIVE_POPUP_MET) {
-    for (int i = 0; i < METERING_PRESET_COUNT; ++i) {
-      popup_add_option(ui, &list, METERING_PRESETS[i].ui_label, 116,
-                       (ui->metering_preset_index == i) ? UI_BTN_STYLE_ACTIVE
-                                                        : UI_BTN_STYLE_DEFAULT,
-                       false);
-    }
-  } else if (ui->active_popup == LIVE_POPUP_QUAL) {
-    for (int i = 0; i < JPEG_QUALITY_PRESET_COUNT; ++i) {
-      popup_add_option(ui, &list, JPEG_QUALITY_PRESETS[i].name, 136,
-                       (ui->quality_preset_index == i) ? UI_BTN_STYLE_ACTIVE
-                                                       : UI_BTN_STYLE_DEFAULT,
-                       false);
-    }
-  } else if (ui->active_popup == LIVE_POPUP_EV) {
-    popup_items_add(&list, "- 1/3 EV", 96, UI_BTN_STYLE_DEFAULT,
-                    &ui->popup_btn_minus, false);
-    char reset_lbl[48];
-    snprintf(reset_lbl, sizeof(reset_lbl), "Reset 0.0 (Now: %+.1f)",
-             (float)ui->ev_step_index / 3.0f);
-    popup_items_add(&list, reset_lbl, 172,
-                    ui->ev_step_index == 0 ? UI_BTN_STYLE_ACTIVE
-                                           : UI_BTN_STYLE_DEFAULT,
-                    &ui->popup_btn_reset, false);
-    popup_items_add(&list, "+ 1/3 EV", 96, UI_BTN_STYLE_DEFAULT,
-                    &ui->popup_btn_plus, false);
-
-    for (int i = 0; i < EV_QUICK_STEP_COUNT; ++i) {
-      char lbl[48];
-      snprintf(lbl, sizeof(lbl), "%+d.0 EV", EV_QUICK_STEPS[i] / 3);
-      popup_add_option(ui, &list, lbl, 76,
-                       (ui->ev_step_index == EV_QUICK_STEPS[i])
-                           ? UI_BTN_STYLE_ACTIVE
-                           : UI_BTN_STYLE_DEFAULT,
-                       (i == 0));
-    }
-  } else if (ui->active_popup == LIVE_POPUP_TEMP) {
-    popup_items_add(&list, "- 500K", 92, UI_BTN_STYLE_DEFAULT,
-                    &ui->popup_btn_minus, false);
-    char reset_lbl[48];
-    snprintf(reset_lbl, sizeof(reset_lbl), "5500K (Now: %dK)",
-             ui->wb_kelvin_value);
-    popup_items_add(&list, reset_lbl, 168,
-                    ui->wb_kelvin_value == 5500 ? UI_BTN_STYLE_ACTIVE
-                                                : UI_BTN_STYLE_DEFAULT,
-                    &ui->popup_btn_reset, false);
-    popup_items_add(&list, "+ 500K", 92, UI_BTN_STYLE_DEFAULT,
-                    &ui->popup_btn_plus, false);
-
-    for (int i = 0; i < KELVIN_QUICK_PRESET_COUNT; ++i) {
-      char lbl[48];
-      snprintf(lbl, sizeof(lbl), "%dK", KELVIN_QUICK_PRESETS[i]);
-      popup_add_option(
-          ui, &list, lbl, 76,
-          (WB_PRESETS[ui->wb_preset_index].mode == CAMERA_WB_MODE_KELVIN &&
-           ui->wb_kelvin_value == KELVIN_QUICK_PRESETS[i])
-              ? UI_BTN_STYLE_ACTIVE
-              : UI_BTN_STYLE_DEFAULT,
-          (i == 0));
-    }
-  } else if (ui->active_popup == LIVE_POPUP_SS) {
-    for (int i = 0; i < SHUTTER_PRESET_COUNT; ++i) {
-      popup_add_option(ui, &list, SHUTTER_PRESETS[i].label, 88,
-                       (ui->shutter_preset_index == i) ? UI_BTN_STYLE_ACTIVE
-                                                       : UI_BTN_STYLE_DEFAULT,
-                       false);
-    }
-  } else if (ui->active_popup == LIVE_POPUP_GRID) {
-    for (int i = 0; i < GRID_PRESET_COUNT; ++i) {
-      popup_add_option(ui, &list, GRID_PRESETS[i].popup_label, 104,
-                       (ui->grid_mode_index == i) ? UI_BTN_STYLE_ACTIVE
-                                                  : UI_BTN_STYLE_DEFAULT,
-                       false);
-    }
-  } else if (ui->active_popup == LIVE_POPUP_ASPECT) {
-    for (int i = 0; i < ASPECT_PRESET_COUNT; ++i) {
-      popup_add_option(ui, &list, ASPECT_PRESETS[i].popup_label, 96,
-                       (ui->aspect_mask_index == i) ? UI_BTN_STYLE_ACTIVE
-                                                    : UI_BTN_STYLE_DEFAULT,
-                       false);
-    }
-  } else if (ui->active_popup == LIVE_POPUP_DRIVE) {
-    for (int i = 0; i < DRIVE_PRESET_COUNT; ++i) {
-      popup_add_option(ui, &list, DRIVE_PRESETS[i].popup_label, 92,
-                       (ui->drive_mode_index == i) ? UI_BTN_STYLE_ACTIVE
-                                                   : UI_BTN_STYLE_DEFAULT,
-                       false);
-    }
-
-    LiveDriveMode dmode = DRIVE_PRESETS[ui->drive_mode_index].mode;
-    if (dmode == LIVE_DRIVE_INTERVAL) {
-      popup_items_add(&list, "Intvl -", 84, UI_BTN_STYLE_DEFAULT,
-                      &ui->popup_btn_minus, true);
-      char ir_lbl[48];
-      snprintf(ir_lbl, sizeof(ir_lbl), "Interval: %s",
-               INTERVAL_SEC_PRESETS[ui->interval_sec_index].label);
-      popup_items_add(&list, ir_lbl, 148, UI_BTN_STYLE_ACCENT,
-                      &ui->popup_btn_reset, false);
-      popup_items_add(&list, "Intvl +", 84, UI_BTN_STYLE_DEFAULT,
-                      &ui->popup_btn_plus, false);
-
-      popup_items_add(&list, "Shots -", 84, UI_BTN_STYLE_DEFAULT,
-                      &ui->popup_sub_minus, true);
-      char sr_lbl[48];
-      int scnt = INTERVAL_SHOT_PRESETS[ui->interval_shots_index].count;
-      if (scnt == 0) {
-        snprintf(sr_lbl, sizeof(sr_lbl), "Shots: Inf (Unlimited)");
-      } else {
-        snprintf(sr_lbl, sizeof(sr_lbl), "Shots: %d frames", scnt);
-      }
-      popup_items_add(&list, sr_lbl, 148, UI_BTN_STYLE_ACCENT,
-                      &ui->popup_sub_reset, false);
-      popup_items_add(&list, "Shots +", 84, UI_BTN_STYLE_DEFAULT,
-                      &ui->popup_sub_plus, false);
-    } else if (dmode == LIVE_DRIVE_AEB) {
-      for (int i = 0; i < AEB_STEP_PRESET_COUNT; ++i) {
-        char lbl[48];
-        snprintf(lbl, sizeof(lbl), "Step %s", AEB_STEP_PRESETS[i].label);
-        popup_add_sub_option(ui, &list, lbl, 112,
-                             (ui->aeb_step_index == i) ? UI_BTN_STYLE_ACCENT
-                                                       : UI_BTN_STYLE_DEFAULT,
-                             (i == 0));
-      }
-    }
+  if (spec->build_custom) {
+    spec->build_custom(ui, &list);
+  } else if (spec->preset_desc) {
+    popup_build_preset_list(ui, spec->preset_desc, &list);
   }
 
   /* Pass 1: Compute wrapped relative button positions within max_panel_w */
@@ -1355,58 +1548,41 @@ static void render_live_popup(SDL_Renderer *renderer, LiveUiController *ui,
   }
 }
 
-static void toggle_popup(LiveUiController *ui, LivePopupType type) {
-  if (ui->active_popup == type) {
-    ui->active_popup = LIVE_POPUP_NONE;
-  } else {
-    ui->active_popup = type;
-  }
-}
-
 static void handle_live_wheel_or_step(LiveUiController *ui,
                                       CameraStream *camera, int dir, int px,
                                       int py) {
   if (dir == 0) {
     return;
   }
-  if (ui_rect_contains(&ui->hud_btn_ss, px, py) ||
-      ui->active_popup == LIVE_POPUP_SS) {
-    live_ui_set_shutter_index(ui, camera, ui->shutter_preset_index + dir);
-  } else if (ui_rect_contains(&ui->hud_btn_iso, px, py) ||
-             ui->active_popup == LIVE_POPUP_ISO) {
-    live_ui_set_iso_index(ui, camera, ui->iso_preset_index + dir);
-  } else if (ui_rect_contains(&ui->hud_btn_ev, px, py) ||
-             ui->active_popup == LIVE_POPUP_EV) {
-    live_ui_step_ev(ui, camera, dir);
-  } else if (ui_rect_contains(&ui->hud_btn_wb, px, py) ||
-             ui->active_popup == LIVE_POPUP_WB) {
-    live_ui_set_wb_index(ui, camera, ui->wb_preset_index + dir);
-  } else if (ui_rect_contains(&ui->hud_btn_temp, px, py) ||
-             ui->active_popup == LIVE_POPUP_TEMP) {
-    live_ui_set_kelvin(ui, camera, ui->wb_kelvin_value + dir * 500);
-  } else if (ui_rect_contains(&ui->hud_btn_lock, px, py)) {
-    live_ui_toggle_awb_lock(ui, camera);
-  } else if (ui_rect_contains(&ui->hud_btn_met, px, py) ||
-             ui->active_popup == LIVE_POPUP_MET) {
-    live_ui_set_metering_index(ui, camera, ui->metering_preset_index + dir);
-  } else if (ui_rect_contains(&ui->hud_btn_qual, px, py) ||
-             ui->active_popup == LIVE_POPUP_QUAL) {
-    live_ui_set_quality_index(ui, ui->quality_preset_index + dir);
-  } else if (ui_rect_contains(&ui->hud_btn_grid, px, py) ||
-             ui->active_popup == LIVE_POPUP_GRID) {
-    live_ui_set_grid_index(ui, ui->grid_mode_index + dir);
-  } else if (ui_rect_contains(&ui->hud_btn_aspect, px, py) ||
-             ui->active_popup == LIVE_POPUP_ASPECT) {
-    live_ui_set_aspect_index(ui, ui->aspect_mask_index + dir);
-  } else if (ui_rect_contains(&ui->hud_btn_drive, px, py) ||
-             ui_rect_contains(&ui->top_btn_drive, px, py) ||
-             ui->active_popup == LIVE_POPUP_DRIVE) {
-    live_ui_set_drive_index(ui, camera, ui->drive_mode_index + dir);
-  } else {
-    /* Default wheel action on live viewfinder: adjust EV compensation */
-    live_ui_step_ev(ui, camera, dir);
+  for (int i = 0; i < LIVE_HUD_BTN_COUNT; ++i) {
+    const LiveHudButtonSpec *spec = &HUD_BUTTON_SPECS[i];
+    bool hit_hud = ui_rect_contains(&ui->hud_btn_rects[i], px, py);
+    bool hit_top_drive = (spec->id == LIVE_HUD_BTN_DRIVE) &&
+                         ui_rect_contains(&ui->top_btn_drive, px, py);
+    if (hit_hud || hit_top_drive) {
+      if (spec->on_step) {
+        spec->on_step(ui, camera, dir);
+      }
+      return;
+    }
   }
+  for (int i = 0; i < LIVE_HUD_BTN_COUNT; ++i) {
+    const LiveHudButtonSpec *spec = &HUD_BUTTON_SPECS[i];
+    if (spec->popup_type != LIVE_POPUP_NONE &&
+        ui->active_popup == spec->popup_type) {
+      if (spec->on_step) {
+        spec->on_step(ui, camera, dir);
+      }
+      return;
+    }
+  }
+  /* Default wheel action on live viewfinder: adjust EV compensation */
+  live_ui_step_ev(ui, camera, dir);
 }
+
+/* --------------------------------------------------------------------------
+ * Public API
+ * -------------------------------------------------------------------------- */
 
 void live_ui_init(LiveUiController *ui) {
   if (!ui) {
@@ -1414,43 +1590,17 @@ void live_ui_init(LiveUiController *ui) {
   }
   memset(ui, 0, sizeof(*ui));
   ui->wb_kelvin_value = 5500;
-  ui->quality_preset_index = 1;  /* Default: Fine (90%) */
-  ui->interval_sec_index = 3;    /* Default: 5s */
-  ui->interval_shots_index = 2;  /* Default: 30 shots */
-  ui->aeb_step_index = 2;        /* Default: +/-1.0 EV */
+  ui->quality_preset_index = 1; /* Default: Fine (90%) */
+  drive_controller_init(&ui->drive);
+  audio_beep_init(&ui->audio);
   ui_pointer_clear_hover(&ui->pointer);
-
-  /* Initialize SDL2 Audio for synthesized self-timer & shutter beep tones
-   * (graceful silent fallback if no audio output device is available) */
-  if ((SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO) == 0) {
-    if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) {
-      return;
-    }
-  }
-  SDL_AudioSpec want;
-  SDL_AudioSpec have;
-  SDL_zero(want);
-  SDL_zero(have);
-  want.freq = 44100;
-  want.format = AUDIO_S16SYS;
-  want.channels = 1;
-  want.samples = 1024;
-  want.callback = NULL;
-  SDL_AudioDeviceID dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
-  if (dev > 0) {
-    SDL_PauseAudioDevice(dev, 0);
-    ui->audio_dev = (uint32_t)dev;
-  }
 }
 
 void live_ui_destroy(LiveUiController *ui) {
   if (!ui) {
     return;
   }
-  if (ui->audio_dev != 0) {
-    SDL_CloseAudioDevice((SDL_AudioDeviceID)ui->audio_dev);
-    ui->audio_dev = 0;
-  }
+  audio_beep_destroy(&ui->audio);
 }
 
 void live_ui_update(LiveUiController *ui, CameraStream *camera,
@@ -1458,84 +1608,7 @@ void live_ui_update(LiveUiController *ui, CameraStream *camera,
   if (!ui || !camera) {
     return;
   }
-
-  uint32_t now = SDL_GetTicks();
-
-  /* 1. Self-timer countdown & synthesized sine-wave beep */
-  if (ui->timer_active) {
-    uint32_t elapsed = now - ui->timer_start_ms;
-    if (elapsed >= ui->timer_duration_ms) {
-      ui->timer_active = false;
-      live_ui_trigger_single_capture(ui, camera, save_queue);
-    } else {
-      uint32_t rem_ms = ui->timer_duration_ms - elapsed;
-      uint32_t beep_interval = (rem_ms <= 2000U) ? 250U : 1000U;
-      if (SDL_TICKS_PASSED(now, ui->timer_last_beep_ms + beep_interval)) {
-        ui->timer_last_beep_ms = now;
-        if (rem_ms <= 2000U) {
-          live_ui_play_beep(ui, 1046.5f, 45, 0.25f);
-        } else {
-          live_ui_play_beep(ui, 880.0f, 65, 0.22f);
-        }
-      }
-    }
-  }
-
-  /* 2. Continuous Burst Mode management */
-  if (ui->burst_active) {
-    if (ui->burst_held_by_key && ui->burst_keyup_pending &&
-        SDL_TICKS_PASSED(now, ui->burst_keyup_ms + 120U)) {
-      ui->burst_held_by_key = false;
-      ui->burst_keyup_pending = false;
-    }
-    if (!ui->burst_held_by_key && !ui->burst_held_by_pointer) {
-      live_ui_stop_burst(ui, camera);
-    } else {
-      int pending = async_save_queue_get_pending_count(save_queue);
-      if (pending >= ASYNC_SAVE_QUEUE_CAPACITY - 1) {
-        /* Temporarily throttle burst stream when save queue is full */
-        if (camera_stream_is_burst_mode(camera)) {
-          camera_stream_set_burst_mode(camera, false);
-        }
-      } else {
-        if (!camera_stream_is_burst_mode(camera)) {
-          camera_stream_set_burst_mode(camera, true);
-        }
-      }
-    }
-  }
-
-  /* 3. Interval shooting scheduler */
-  if (ui->interval_active && !ui->interval_waiting_capture) {
-    if (SDL_TICKS_PASSED(now, ui->interval_next_shot_ms)) {
-      if (!camera_stream_is_still_pending(camera) &&
-          async_save_queue_get_pending_count(save_queue) <
-              ASYNC_SAVE_QUEUE_CAPACITY) {
-        if (camera_stream_request_still(camera)) {
-          ui->interval_waiting_capture = true;
-          ui->interval_next_shot_ms = now + ui->interval_step_ms;
-          live_ui_play_beep(ui, 1320.0f, 45, 0.22f);
-        }
-      }
-    }
-  }
-
-  /* 4. Auto Exposure Bracketing (AEB) exposure settle & trigger */
-  if (ui->aeb_active && ui->aeb_waiting_settle && !ui->aeb_waiting_capture) {
-    uint64_t cur_seq = camera_stream_get_frame_sequence(camera);
-    bool frames_settled = (cur_seq >= ui->aeb_settle_start_seq + 4ULL);
-    bool time_settled = SDL_TICKS_PASSED(now, ui->aeb_settle_start_ms + 150U);
-    if ((frames_settled || time_settled) &&
-        !camera_stream_is_still_pending(camera) &&
-        async_save_queue_get_pending_count(save_queue) <
-            ASYNC_SAVE_QUEUE_CAPACITY) {
-      if (camera_stream_request_still(camera)) {
-        ui->aeb_waiting_settle = false;
-        ui->aeb_waiting_capture = true;
-        live_ui_play_beep(ui, 1200.0f, 45, 0.24f);
-      }
-    }
-  }
+  drive_controller_update(&ui->drive, camera, save_queue, &ui->audio);
 }
 
 bool live_ui_on_still_captured(LiveUiController *ui, CameraStream *camera,
@@ -1543,80 +1616,8 @@ bool live_ui_on_still_captured(LiveUiController *ui, CameraStream *camera,
   if (!ui) {
     return true;
   }
-
-  /* 1. Burst Mode: count shot, click sound, suppress Quick Review while held */
-  if (ui->burst_active ||
-      DRIVE_PRESETS[ui->drive_mode_index].mode == LIVE_DRIVE_BURST) {
-    ui->burst_shot_count++;
-    live_ui_play_beep(ui, 1480.0f, 22, 0.16f);
-    APP_LOG_INFO("[-] 連写キャプチャ: %d 枚目", ui->burst_shot_count);
-    if (ui->burst_active) {
-      return false;
-    }
-    return true;
-  }
-
-  /* 2. Interval Shooting: advance counter, suppress Quick Review until final
-   * shot */
-  if (ui->interval_active) {
-    ui->interval_waiting_capture = false;
-    ui->interval_shots_taken++;
-    if (ui->interval_target_shots > 0) {
-      APP_LOG_INFO("[-] インターバル撮影: %d / %d 枚目完了",
-                   ui->interval_shots_taken, ui->interval_target_shots);
-      if (ui->interval_shots_taken >= ui->interval_target_shots) {
-        ui->interval_active = false;
-        live_ui_play_beep(ui, 1567.98f, 110, 0.28f);
-        APP_LOG_INFO("[-] インターバル撮影が完了しました (計 %d 枚)。",
-                     ui->interval_shots_taken);
-        return true;
-      }
-    } else {
-      APP_LOG_INFO("[-] インターバル撮影: %d 枚目完了 (無制限モード)",
-                   ui->interval_shots_taken);
-    }
-    return false;
-  }
-
-  /* 3. Auto Exposure Bracketing (AEB): advance across 3 bracketed shots */
-  if (ui->aeb_active) {
-    ui->aeb_waiting_capture = false;
-    int idx = ui->aeb_shot_index;
-    if (idx < 0 || idx > 2) {
-      idx = 0;
-    }
-    float shot_ev = (float)ui->aeb_target_ev_steps[idx] / 3.0f;
-    if (still) {
-      still->exp_status.ev_compensation = shot_ev;
-    }
-    APP_LOG_INFO("[-] AEB撮影: %d / 3 枚目完了 (%+.1f EV)", idx + 1, shot_ev);
-
-    if (idx < 2) {
-      ui->aeb_shot_index = idx + 1;
-      float next_ev = (float)ui->aeb_target_ev_steps[ui->aeb_shot_index] / 3.0f;
-      if (camera) {
-        camera_stream_set_ev(camera, next_ev);
-        ui->aeb_settle_start_seq = camera_stream_get_frame_sequence(camera);
-      }
-      ui->aeb_settle_start_ms = SDL_GetTicks();
-      ui->aeb_waiting_settle = true;
-      return false;
-    } else {
-      /* 3rd shot complete: restore base EV */
-      ui->aeb_active = false;
-      ui->aeb_waiting_settle = false;
-      ui->ev_step_index = ui->aeb_base_ev_step;
-      if (camera) {
-        camera_stream_set_ev(camera, (float)ui->ev_step_index / 3.0f);
-      }
-      live_ui_play_beep(ui, 1567.98f, 100, 0.26f);
-      APP_LOG_INFO("[-] AEB 3枚連続撮影が完了しました (基準EV %+.1f に復帰)。",
-                   (float)ui->ev_step_index / 3.0f);
-      return true;
-    }
-  }
-
-  return true;
+  return drive_controller_on_still_captured(&ui->drive, camera, &ui->audio,
+                                            still, &ui->ev_step_index);
 }
 
 void live_ui_print_help(const CameraStream *camera) {
@@ -1660,61 +1661,13 @@ int live_ui_get_jpeg_quality(const LiveUiController *ui) {
 
 void live_ui_apply_aspect_crop(const LiveUiController *ui,
                                CameraCapturedStill *still) {
-  if (!ui || !still || !still->data || still->width <= 0 ||
-      still->height <= 0) {
-    return;
-  }
-  if (ui->aspect_mask_index <= 0 ||
+  if (!ui || ui->aspect_mask_index <= 0 ||
       ui->aspect_mask_index >= ASPECT_PRESET_COUNT) {
     return;
   }
-
-  int aspect_w = ASPECT_PRESETS[ui->aspect_mask_index].aspect_w;
-  int aspect_h = ASPECT_PRESETS[ui->aspect_mask_index].aspect_h;
-  if (aspect_w <= 0 || aspect_h <= 0) {
-    return;
-  }
-
-  SDL_Rect full_bounds = {0, 0, still->width, still->height};
-  SDL_Rect crop_rect = {0, 0, still->width, still->height};
-  ui_calc_aspect_fit_rect(aspect_w, aspect_h, &full_bounds, &crop_rect);
-
-  /* Align cropped dimensions to even pixels for clean JPEG chroma subsampling */
-  int crop_w = crop_rect.w & ~1;
-  int crop_h = crop_rect.h & ~1;
-  if (crop_w < 2) {
-    crop_w = crop_rect.w;
-  }
-  if (crop_h < 2) {
-    crop_h = crop_rect.h;
-  }
-  int crop_x = (still->width - crop_w) / 2;
-  int crop_y = (still->height - crop_h) / 2;
-
-  if (crop_w <= 0 || crop_h <= 0 ||
-      (crop_w == still->width && crop_h == still->height)) {
-    return;
-  }
-
-  int src_stride = still->stride > 0 ? still->stride : (still->width * 3);
-  int dst_stride = crop_w * 3;
-
-  for (int y = 0; y < crop_h; ++y) {
-    const uint8_t *src_row = still->data +
-                             (size_t)(crop_y + y) * (size_t)src_stride +
-                             (size_t)crop_x * 3U;
-    uint8_t *dst_row = still->data + (size_t)y * (size_t)dst_stride;
-    if (dst_row != src_row) {
-      memmove(dst_row, src_row, (size_t)dst_stride);
-    }
-  }
-
-  still->width = crop_w;
-  still->height = crop_h;
-  still->stride = dst_stride;
-  still->size = (size_t)dst_stride * (size_t)crop_h;
-  APP_LOG_INFO("[-] アスペクト比クロップ適用 (%s): %dx%d",
-               ASPECT_PRESETS[ui->aspect_mask_index].hud_label, crop_w, crop_h);
+  const AspectPreset *ap = &ASPECT_PRESETS[ui->aspect_mask_index];
+  image_utils_crop_still_aspect(still, ap->aspect_w, ap->aspect_h,
+                                ap->hud_label);
 }
 
 bool live_ui_is_quit_requested(const LiveUiController *ui) {
@@ -1754,12 +1707,12 @@ void live_ui_render(LiveUiController *ui, SDL_Renderer *renderer,
 
   char top_drv_str[40];
   snprintf(top_drv_str, sizeof(top_drv_str), "Drive:%s [D]",
-           DRIVE_PRESETS[ui->drive_mode_index].hud_label);
+           drive_controller_get_hud_label(&ui->drive));
   text_renderer_draw_button(
       renderer, top_drv_str, tx, ty, 128, th,
       ui->active_popup == LIVE_POPUP_DRIVE
           ? UI_BTN_STYLE_ACTIVE
-          : (ui->drive_mode_index != 0 ? UI_BTN_STYLE_ACCENT
+          : (ui->drive.mode_index != 0 ? UI_BTN_STYLE_ACCENT
                                        : UI_BTN_STYLE_DEFAULT),
       live_btn_hovered(ui, &ui->top_btn_drive),
       live_btn_pressed(ui, &ui->top_btn_drive), &r);
@@ -1808,13 +1761,13 @@ void live_ui_render(LiveUiController *ui, SDL_Renderer *renderer,
 
   const char *sh_label = "SHOT";
   UiButtonStyle sh_style = UI_BTN_STYLE_DANGER;
-  if (ui->timer_active) {
+  if (ui->drive.timer_active) {
     sh_label = "CANCEL";
     sh_style = UI_BTN_STYLE_ACCENT;
-  } else if (ui->interval_active || ui->aeb_active) {
+  } else if (ui->drive.interval_active || ui->drive.aeb_active) {
     sh_label = "STOP";
     sh_style = UI_BTN_STYLE_ACCENT;
-  } else if (ui->burst_active) {
+  } else if (ui->drive.burst_active) {
     sh_label = "BURST";
     sh_style = UI_BTN_STYLE_ACTIVE;
   } else if (still_busy) {
@@ -1855,17 +1808,9 @@ void live_ui_render(LiveUiController *ui, SDL_Renderer *renderer,
   /* 4. Left-edge vertical shooting parameter column (shown only when
    * settings_visible is true) */
   if (!ui->settings_visible) {
-    ui->hud_btn_ss = (SDL_Rect){0, 0, 0, 0};
-    ui->hud_btn_iso = (SDL_Rect){0, 0, 0, 0};
-    ui->hud_btn_ev = (SDL_Rect){0, 0, 0, 0};
-    ui->hud_btn_wb = (SDL_Rect){0, 0, 0, 0};
-    ui->hud_btn_temp = (SDL_Rect){0, 0, 0, 0};
-    ui->hud_btn_lock = (SDL_Rect){0, 0, 0, 0};
-    ui->hud_btn_met = (SDL_Rect){0, 0, 0, 0};
-    ui->hud_btn_qual = (SDL_Rect){0, 0, 0, 0};
-    ui->hud_btn_grid = (SDL_Rect){0, 0, 0, 0};
-    ui->hud_btn_aspect = (SDL_Rect){0, 0, 0, 0};
-    ui->hud_btn_drive = (SDL_Rect){0, 0, 0, 0};
+    for (int i = 0; i < LIVE_HUD_BTN_COUNT; ++i) {
+      ui->hud_btn_rects[i] = (SDL_Rect){0, 0, 0, 0};
+    }
     if (ui->active_popup != LIVE_POPUP_DRIVE) {
       ui->active_popup = LIVE_POPUP_NONE;
     }
@@ -1877,182 +1822,40 @@ void live_ui_render(LiveUiController *ui, SDL_Renderer *renderer,
   int by = 56;
   int avail_h = win_h - by - 10;
   int bgap = avail_h >= 460 ? 5 : 3;
-  int bh = (avail_h - 10 * bgap) / 11;
+  int bh = (avail_h - (LIVE_HUD_BTN_COUNT - 1) * bgap) / LIVE_HUD_BTN_COUNT;
   if (bh > 38) {
     bh = 38;
   }
   if (bh < 26) {
     bh = 26;
   }
+
+  char hud_labels[LIVE_HUD_BTN_COUNT][48];
   int bw = 156;
-
-  char ss_str[48];
-  if (status->shutter_us_setting > 0) {
-    char m_ss[24];
-    ui_format_shutter_speed(status->shutter_us_setting, m_ss, sizeof(m_ss));
-    snprintf(ss_str, sizeof(ss_str), "SS:%s[M]", m_ss);
-  } else {
-    char a_ss[24];
-    ui_format_shutter_speed(status->actual_exposure_us, a_ss, sizeof(a_ss));
-    snprintf(ss_str, sizeof(ss_str), "SS:Auto(%s)", a_ss);
-  }
-  int w_ss = calc_button_width(ss_str, bw);
-  if (w_ss > bw) {
-    bw = w_ss;
-  }
-  text_renderer_draw_button(renderer, ss_str, bx, by, bw, bh,
-                            ui->active_popup == LIVE_POPUP_SS
-                                ? UI_BTN_STYLE_ACTIVE
-                                : (status->shutter_us_setting > 0
-                                       ? UI_BTN_STYLE_ACCENT
-                                       : UI_BTN_STYLE_DEFAULT),
-                            live_btn_hovered(ui, &ui->hud_btn_ss),
-                            live_btn_pressed(ui, &ui->hud_btn_ss), &r);
-  ui->hud_btn_ss = r;
-  by += r.h + bgap;
-
-  char iso_str[48];
-  if (status->iso_setting > 0) {
-    snprintf(iso_str, sizeof(iso_str), "ISO:%d[M]", status->iso_setting);
-  } else {
-    int actual_iso = (int)(status->actual_analogue_gain * 100.0f + 0.5f);
-    if (actual_iso < 100) {
-      actual_iso = 100;
+  for (int i = 0; i < LIVE_HUD_BTN_COUNT; ++i) {
+    HUD_BUTTON_SPECS[i].format_label(ui, status, hud_labels[i],
+                                     sizeof(hud_labels[i]));
+    int w = calc_button_width(hud_labels[i], bw);
+    if (w > bw) {
+      bw = w;
     }
-    actual_iso = ((actual_iso + 5) / 10) * 10;
-    snprintf(iso_str, sizeof(iso_str), "ISO:Auto(%d)", actual_iso);
   }
-  text_renderer_draw_button(renderer, iso_str, bx, by, bw, bh,
-                            ui->active_popup == LIVE_POPUP_ISO
-                                ? UI_BTN_STYLE_ACTIVE
-                                : (status->iso_setting > 0
-                                       ? UI_BTN_STYLE_ACCENT
-                                       : UI_BTN_STYLE_DEFAULT),
-                            live_btn_hovered(ui, &ui->hud_btn_iso),
-                            live_btn_pressed(ui, &ui->hud_btn_iso), &r);
-  ui->hud_btn_iso = r;
-  by += r.h + bgap;
 
-  char ev_str[32];
-  snprintf(ev_str, sizeof(ev_str), "EV:%+.1f", status->ev_compensation);
-  text_renderer_draw_button(renderer, ev_str, bx, by, bw, bh,
-                            ui->active_popup == LIVE_POPUP_EV
-                                ? UI_BTN_STYLE_ACTIVE
-                                : (ui->ev_step_index != 0
-                                       ? UI_BTN_STYLE_ACCENT
-                                       : UI_BTN_STYLE_DEFAULT),
-                            live_btn_hovered(ui, &ui->hud_btn_ev),
-                            live_btn_pressed(ui, &ui->hud_btn_ev), &r);
-  ui->hud_btn_ev = r;
-  by += r.h + bgap;
-
-  char wb_str[48];
-  snprintf(wb_str, sizeof(wb_str), "WB:%s",
-           WB_PRESETS[ui->wb_preset_index].ui_label);
-  text_renderer_draw_button(renderer, wb_str, bx, by, bw, bh,
-                            ui->active_popup == LIVE_POPUP_WB
-                                ? UI_BTN_STYLE_ACTIVE
-                                : (ui->wb_preset_index != 0
-                                       ? UI_BTN_STYLE_ACCENT
-                                       : UI_BTN_STYLE_DEFAULT),
-                            live_btn_hovered(ui, &ui->hud_btn_wb),
-                            live_btn_pressed(ui, &ui->hud_btn_wb), &r);
-  ui->hud_btn_wb = r;
-  by += r.h + bgap;
-
-  int disp_k = (WB_PRESETS[ui->wb_preset_index].mode == CAMERA_WB_MODE_KELVIN)
-                   ? ui->wb_kelvin_value
-                   : (status->actual_colour_temp_k > 0
-                          ? ((status->actual_colour_temp_k + 50) / 100) * 100
-                          : 5500);
-  char k_str[32];
-  snprintf(k_str, sizeof(k_str), "K:%dK", disp_k);
-  text_renderer_draw_button(
-      renderer, k_str, bx, by, bw, bh,
-      ui->active_popup == LIVE_POPUP_TEMP
-          ? UI_BTN_STYLE_ACTIVE
-          : (WB_PRESETS[ui->wb_preset_index].mode == CAMERA_WB_MODE_KELVIN
-                 ? UI_BTN_STYLE_ACCENT
-                 : UI_BTN_STYLE_DEFAULT),
-      live_btn_hovered(ui, &ui->hud_btn_temp),
-      live_btn_pressed(ui, &ui->hud_btn_temp), &r);
-  ui->hud_btn_temp = r;
-  by += r.h + bgap;
-
-  text_renderer_draw_button(
-      renderer, ui->awb_locked ? "AWB:LOCK" : "AWB:Free", bx, by, bw, bh,
-      ui->awb_locked ? UI_BTN_STYLE_ACCENT : UI_BTN_STYLE_DEFAULT,
-      live_btn_hovered(ui, &ui->hud_btn_lock),
-      live_btn_pressed(ui, &ui->hud_btn_lock), &r);
-  ui->hud_btn_lock = r;
-  by += r.h + bgap;
-
-  char met_str[32];
-  snprintf(met_str, sizeof(met_str), "Met:%s",
-           METERING_PRESETS[ui->metering_preset_index].ui_label);
-  text_renderer_draw_button(renderer, met_str, bx, by, bw, bh,
-                            ui->active_popup == LIVE_POPUP_MET
-                                ? UI_BTN_STYLE_ACTIVE
-                                : (ui->metering_preset_index != 0
-                                       ? UI_BTN_STYLE_ACCENT
-                                       : UI_BTN_STYLE_DEFAULT),
-                            live_btn_hovered(ui, &ui->hud_btn_met),
-                            live_btn_pressed(ui, &ui->hud_btn_met), &r);
-  ui->hud_btn_met = r;
-  by += r.h + bgap;
-
-  char q_str[32];
-  snprintf(q_str, sizeof(q_str), "JPG:%s",
-           JPEG_QUALITY_PRESETS[ui->quality_preset_index].hud_label);
-  text_renderer_draw_button(renderer, q_str, bx, by, bw, bh,
-                            ui->active_popup == LIVE_POPUP_QUAL
-                                ? UI_BTN_STYLE_ACTIVE
-                                : UI_BTN_STYLE_DEFAULT,
-                            live_btn_hovered(ui, &ui->hud_btn_qual),
-                            live_btn_pressed(ui, &ui->hud_btn_qual), &r);
-  ui->hud_btn_qual = r;
-  by += r.h + bgap;
-
-  char grid_str[32];
-  snprintf(grid_str, sizeof(grid_str), "Grid:%s",
-           GRID_PRESETS[ui->grid_mode_index].hud_label);
-  text_renderer_draw_button(renderer, grid_str, bx, by, bw, bh,
-                            ui->active_popup == LIVE_POPUP_GRID
-                                ? UI_BTN_STYLE_ACTIVE
-                                : (ui->grid_mode_index != 0
-                                       ? UI_BTN_STYLE_ACCENT
-                                       : UI_BTN_STYLE_DEFAULT),
-                            live_btn_hovered(ui, &ui->hud_btn_grid),
-                            live_btn_pressed(ui, &ui->hud_btn_grid), &r);
-  ui->hud_btn_grid = r;
-  by += r.h + bgap;
-
-  char asp_str[32];
-  snprintf(asp_str, sizeof(asp_str), "Aspect:%s",
-           ASPECT_PRESETS[ui->aspect_mask_index].hud_label);
-  text_renderer_draw_button(renderer, asp_str, bx, by, bw, bh,
-                            ui->active_popup == LIVE_POPUP_ASPECT
-                                ? UI_BTN_STYLE_ACTIVE
-                                : (ui->aspect_mask_index != 0
-                                       ? UI_BTN_STYLE_ACCENT
-                                       : UI_BTN_STYLE_DEFAULT),
-                            live_btn_hovered(ui, &ui->hud_btn_aspect),
-                            live_btn_pressed(ui, &ui->hud_btn_aspect), &r);
-  ui->hud_btn_aspect = r;
-  by += r.h + bgap;
-
-  char drv_str[32];
-  snprintf(drv_str, sizeof(drv_str), "Drive:%s",
-           DRIVE_PRESETS[ui->drive_mode_index].hud_label);
-  text_renderer_draw_button(renderer, drv_str, bx, by, bw, bh,
-                            ui->active_popup == LIVE_POPUP_DRIVE
-                                ? UI_BTN_STYLE_ACTIVE
-                                : (ui->drive_mode_index != 0
-                                       ? UI_BTN_STYLE_ACCENT
-                                       : UI_BTN_STYLE_DEFAULT),
-                            live_btn_hovered(ui, &ui->hud_btn_drive),
-                            live_btn_pressed(ui, &ui->hud_btn_drive), &r);
-  ui->hud_btn_drive = r;
+  for (int i = 0; i < LIVE_HUD_BTN_COUNT; ++i) {
+    const LiveHudButtonSpec *spec = &HUD_BUTTON_SPECS[i];
+    UiButtonStyle style = UI_BTN_STYLE_DEFAULT;
+    if (spec->popup_type != LIVE_POPUP_NONE &&
+        ui->active_popup == spec->popup_type) {
+      style = UI_BTN_STYLE_ACTIVE;
+    } else if (spec->is_accent && spec->is_accent(ui, status)) {
+      style = UI_BTN_STYLE_ACCENT;
+    }
+    text_renderer_draw_button(renderer, hud_labels[i], bx, by, bw, bh, style,
+                              live_btn_hovered(ui, &ui->hud_btn_rects[i]),
+                              live_btn_pressed(ui, &ui->hud_btn_rects[i]), &r);
+    ui->hud_btn_rects[i] = r;
+    by += r.h + bgap;
+  }
 
   /* 5. Active parameter popup selector next to the left parameter column */
   render_live_popup(renderer, ui, win_w, win_h);
@@ -2152,7 +1955,7 @@ bool live_ui_handle_key(LiveUiController *ui, CameraStream *camera,
 
   case SDLK_d:
     live_ui_set_drive_index(
-        ui, camera, ui->drive_mode_index + (shift_held ? -1 : 1));
+        ui, camera, ui->drive.mode_index + (shift_held ? -1 : 1));
     return true;
 
   case SDLK_r:
@@ -2161,12 +1964,8 @@ bool live_ui_handle_key(LiveUiController *ui, CameraStream *camera,
 
   case SDLK_SPACE:
     ui->active_popup = LIVE_POPUP_NONE;
-    if (DRIVE_PRESETS[ui->drive_mode_index].mode == LIVE_DRIVE_BURST) {
-      ui->burst_held_by_key = true;
-      ui->burst_keyup_pending = false;
-      if (!ui->burst_active) {
-        live_ui_start_burst(ui, camera, save_queue);
-      }
+    if (drive_controller_handle_burst_key_down(&ui->drive, camera,
+                                               save_queue)) {
       return true;
     }
     if (key_event->repeat != 0) {
@@ -2187,11 +1986,7 @@ bool live_ui_handle_key_up(LiveUiController *ui, CameraStream *camera,
     return false;
   }
   if (key_event->keysym.sym == SDLK_SPACE) {
-    if (ui->burst_held_by_key) {
-      ui->burst_keyup_pending = true;
-      ui->burst_keyup_ms = SDL_GetTicks();
-      return true;
-    }
+    return drive_controller_handle_burst_key_up(&ui->drive);
   }
   return false;
 }
@@ -2208,11 +2003,10 @@ void live_ui_handle_pointer_down(LiveUiController *ui, CameraStream *camera,
     ui->pointer.down = true;
     ui->pointer.down_x = x;
     ui->pointer.down_y = y;
-    if (camera &&
-        DRIVE_PRESETS[ui->drive_mode_index].mode == LIVE_DRIVE_BURST &&
-        ui_rect_contains(&ui->btn_shutter, x, y)) {
-      ui->burst_held_by_pointer = true;
-      live_ui_start_burst(ui, camera, save_queue);
+    if (camera && ui_rect_contains(&ui->btn_shutter, x, y) &&
+        drive_controller_handle_burst_pointer_down(&ui->drive, camera,
+                                                   save_queue)) {
+      ui->active_popup = LIVE_POPUP_NONE;
     }
   } else if (button == SDL_BUTTON_RIGHT && camera) {
     /* Right click steps backward on hovered Live HUD button */
@@ -2242,11 +2036,7 @@ void live_ui_handle_pointer_up(LiveUiController *ui, CameraStream *camera,
   ui->pointer.y = y;
   ui->pointer.down = false;
 
-  if (ui->burst_held_by_pointer) {
-    ui->burst_held_by_pointer = false;
-    if (!ui->burst_held_by_key) {
-      live_ui_stop_burst(ui, camera);
-    }
+  if (drive_controller_handle_burst_pointer_up(&ui->drive, camera)) {
     return;
   }
 
@@ -2272,137 +2062,8 @@ void live_ui_handle_pointer_up(LiveUiController *ui, CameraStream *camera,
       return;
     }
 
-    if (ui->active_popup == LIVE_POPUP_EV) {
-      if (ui_rect_clicked(&ui->popup_btn_minus, sx, sy, x, y)) {
-        live_ui_step_ev(ui, camera, -1);
-        return;
-      }
-      if (ui_rect_clicked(&ui->popup_btn_plus, sx, sy, x, y)) {
-        live_ui_step_ev(ui, camera, 1);
-        return;
-      }
-      if (ui_rect_clicked(&ui->popup_btn_reset, sx, sy, x, y)) {
-        ui->ev_step_index = 0;
-        camera_stream_set_ev(camera, 0.0f);
-        APP_LOG_INFO("[-] 露出補正 (EV): +0.00 EV");
-        return;
-      }
-      int ev_opt_limit = ui->popup_opt_count;
-      if (ev_opt_limit > EV_QUICK_STEP_COUNT) {
-        ev_opt_limit = EV_QUICK_STEP_COUNT;
-      }
-      if (ev_opt_limit > LIVE_POPUP_MAX_OPTIONS) {
-        ev_opt_limit = LIVE_POPUP_MAX_OPTIONS;
-      }
-      for (int i = 0; i < ev_opt_limit; ++i) {
-        if (ui_rect_clicked(&ui->popup_opt_rects[i], sx, sy, x, y)) {
-          ui->ev_step_index = EV_QUICK_STEPS[i];
-          camera_stream_set_ev(camera, (float)ui->ev_step_index / 3.0f);
-          APP_LOG_INFO("[-] 露出補正 (EV): %+.2f EV",
-                       (float)ui->ev_step_index / 3.0f);
-          return;
-        }
-      }
-    } else if (ui->active_popup == LIVE_POPUP_TEMP) {
-      if (ui_rect_clicked(&ui->popup_btn_minus, sx, sy, x, y)) {
-        live_ui_set_kelvin(ui, camera, ui->wb_kelvin_value - 500);
-        return;
-      }
-      if (ui_rect_clicked(&ui->popup_btn_plus, sx, sy, x, y)) {
-        live_ui_set_kelvin(ui, camera, ui->wb_kelvin_value + 500);
-        return;
-      }
-      if (ui_rect_clicked(&ui->popup_btn_reset, sx, sy, x, y)) {
-        live_ui_set_kelvin(ui, camera, 5500);
-        return;
-      }
-      int k_opt_limit = ui->popup_opt_count;
-      if (k_opt_limit > KELVIN_QUICK_PRESET_COUNT) {
-        k_opt_limit = KELVIN_QUICK_PRESET_COUNT;
-      }
-      if (k_opt_limit > LIVE_POPUP_MAX_OPTIONS) {
-        k_opt_limit = LIVE_POPUP_MAX_OPTIONS;
-      }
-      for (int i = 0; i < k_opt_limit; ++i) {
-        if (ui_rect_clicked(&ui->popup_opt_rects[i], sx, sy, x, y)) {
-          live_ui_set_kelvin(ui, camera, KELVIN_QUICK_PRESETS[i]);
-          return;
-        }
-      }
-    } else if (ui->active_popup == LIVE_POPUP_DRIVE) {
-      int drv_opt_limit = ui->popup_opt_count;
-      if (drv_opt_limit > LIVE_POPUP_MAX_OPTIONS) {
-        drv_opt_limit = LIVE_POPUP_MAX_OPTIONS;
-      }
-      for (int i = 0; i < drv_opt_limit; ++i) {
-        if (ui_rect_clicked(&ui->popup_opt_rects[i], sx, sy, x, y)) {
-          live_ui_set_drive_index(ui, camera, i);
-          return;
-        }
-      }
-      LiveDriveMode dmode = DRIVE_PRESETS[ui->drive_mode_index].mode;
-      if (dmode == LIVE_DRIVE_INTERVAL) {
-        if (ui_rect_clicked(&ui->popup_btn_minus, sx, sy, x, y)) {
-          live_ui_set_interval_sec_index(ui, ui->interval_sec_index - 1);
-          return;
-        }
-        if (ui_rect_clicked(&ui->popup_btn_plus, sx, sy, x, y)) {
-          live_ui_set_interval_sec_index(ui, ui->interval_sec_index + 1);
-          return;
-        }
-        if (ui_rect_clicked(&ui->popup_btn_reset, sx, sy, x, y)) {
-          live_ui_set_interval_sec_index(ui, 3); /* Default 5s */
-          return;
-        }
-        if (ui_rect_clicked(&ui->popup_sub_minus, sx, sy, x, y)) {
-          live_ui_set_interval_shots_index(ui, ui->interval_shots_index - 1);
-          return;
-        }
-        if (ui_rect_clicked(&ui->popup_sub_plus, sx, sy, x, y)) {
-          live_ui_set_interval_shots_index(ui, ui->interval_shots_index + 1);
-          return;
-        }
-        if (ui_rect_clicked(&ui->popup_sub_reset, sx, sy, x, y)) {
-          live_ui_set_interval_shots_index(ui, 2); /* Default 30 shots */
-          return;
-        }
-      } else if (dmode == LIVE_DRIVE_AEB) {
-        int sub_limit = ui->popup_sub_count;
-        if (sub_limit > LIVE_POPUP_MAX_SUB_OPTIONS) {
-          sub_limit = LIVE_POPUP_MAX_SUB_OPTIONS;
-        }
-        for (int i = 0; i < sub_limit; ++i) {
-          if (ui_rect_clicked(&ui->popup_sub_rects[i], sx, sy, x, y)) {
-            live_ui_set_aeb_step_index(ui, i);
-            return;
-          }
-        }
-      }
-    } else {
-      int opt_limit = ui->popup_opt_count;
-      if (opt_limit > LIVE_POPUP_MAX_OPTIONS) {
-        opt_limit = LIVE_POPUP_MAX_OPTIONS;
-      }
-      for (int i = 0; i < opt_limit; ++i) {
-        if (ui_rect_clicked(&ui->popup_opt_rects[i], sx, sy, x, y)) {
-          if (ui->active_popup == LIVE_POPUP_SS) {
-            live_ui_set_shutter_index(ui, camera, i);
-          } else if (ui->active_popup == LIVE_POPUP_ISO) {
-            live_ui_set_iso_index(ui, camera, i);
-          } else if (ui->active_popup == LIVE_POPUP_WB) {
-            live_ui_set_wb_index(ui, camera, i);
-          } else if (ui->active_popup == LIVE_POPUP_MET) {
-            live_ui_set_metering_index(ui, camera, i);
-          } else if (ui->active_popup == LIVE_POPUP_QUAL) {
-            live_ui_set_quality_index(ui, i);
-          } else if (ui->active_popup == LIVE_POPUP_GRID) {
-            live_ui_set_grid_index(ui, i);
-          } else if (ui->active_popup == LIVE_POPUP_ASPECT) {
-            live_ui_set_aspect_index(ui, i);
-          }
-          return;
-        }
-      }
+    if (handle_popup_click(ui, camera, sx, sy, x, y)) {
+      return;
     }
 
     /* Absorb clicks inside the popup panel background */
@@ -2444,51 +2105,17 @@ void live_ui_handle_pointer_up(LiveUiController *ui, CameraStream *camera,
     return;
   }
 
-  /* 4. Left-edge HUD parameter buttons */
-  if (ui_rect_clicked(&ui->hud_btn_ss, sx, sy, x, y)) {
-    toggle_popup(ui, LIVE_POPUP_SS);
-    return;
-  }
-  if (ui_rect_clicked(&ui->hud_btn_iso, sx, sy, x, y)) {
-    toggle_popup(ui, LIVE_POPUP_ISO);
-    return;
-  }
-  if (ui_rect_clicked(&ui->hud_btn_ev, sx, sy, x, y)) {
-    toggle_popup(ui, LIVE_POPUP_EV);
-    return;
-  }
-  if (ui_rect_clicked(&ui->hud_btn_wb, sx, sy, x, y)) {
-    toggle_popup(ui, LIVE_POPUP_WB);
-    return;
-  }
-  if (ui_rect_clicked(&ui->hud_btn_temp, sx, sy, x, y)) {
-    toggle_popup(ui, LIVE_POPUP_TEMP);
-    return;
-  }
-  if (ui_rect_clicked(&ui->hud_btn_lock, sx, sy, x, y)) {
-    ui->active_popup = LIVE_POPUP_NONE;
-    live_ui_toggle_awb_lock(ui, camera);
-    return;
-  }
-  if (ui_rect_clicked(&ui->hud_btn_met, sx, sy, x, y)) {
-    toggle_popup(ui, LIVE_POPUP_MET);
-    return;
-  }
-  if (ui_rect_clicked(&ui->hud_btn_qual, sx, sy, x, y)) {
-    toggle_popup(ui, LIVE_POPUP_QUAL);
-    return;
-  }
-  if (ui_rect_clicked(&ui->hud_btn_grid, sx, sy, x, y)) {
-    toggle_popup(ui, LIVE_POPUP_GRID);
-    return;
-  }
-  if (ui_rect_clicked(&ui->hud_btn_aspect, sx, sy, x, y)) {
-    toggle_popup(ui, LIVE_POPUP_ASPECT);
-    return;
-  }
-  if (ui_rect_clicked(&ui->hud_btn_drive, sx, sy, x, y)) {
-    toggle_popup(ui, LIVE_POPUP_DRIVE);
-    return;
+  /* 4. Left-edge HUD parameter buttons (table-driven) */
+  for (int i = 0; i < LIVE_HUD_BTN_COUNT; ++i) {
+    if (ui_rect_clicked(&ui->hud_btn_rects[i], sx, sy, x, y)) {
+      const LiveHudButtonSpec *spec = &HUD_BUTTON_SPECS[i];
+      if (spec->on_click) {
+        spec->on_click(ui, camera);
+      } else if (spec->popup_type != LIVE_POPUP_NONE) {
+        toggle_popup(ui, spec->popup_type);
+      }
+      return;
+    }
   }
 
   /* 5. If popup was open and user tapped outside, close popup */
