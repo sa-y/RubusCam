@@ -262,7 +262,7 @@ SDL2 / SDL2_ttf への移行およびフォントテクスチャキャッシュ�
 - [ ] **`src/camera_stream.cpp`（約1,775行）の構造整理** `[優先度: 高]`
   - `requestCompleted()`（約265行）を役割別メソッド（`handleViewfinderBuffer`, `handleStillBuffer`, `handleBurstFallback`, `applyAfControls` 等）に分割する。
   - `captureStillByModeSwitch()` の深いネストを早期リターンと RAII ガード（自動 `munmap` / `disconnect`）でフラット化する (`src/camera_stream.cpp`)。
-- [ ] **`src/main.c` の `main()` 関数（約360行）の分割** `[優先度: 高]`
+- [x] **`src/main.c` の `main()` 関数（約360行）の分割** `[優先度: 高]` *(対応完了)*
   - `AppContext` 構造体を導入し、CLI 解析・初期化・撮影済み静止画のディスパッチ処理・ライブビュー描画・クリーンアップをフェーズ別の関数へ分離する (`src/main.c`)。
 
 ### 5.3 重複コード・カプセル化・共通基盤の改善
