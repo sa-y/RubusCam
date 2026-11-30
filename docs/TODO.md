@@ -259,7 +259,7 @@ SDL2 / SDL2_ttf への移行およびフォントテクスチャキャッシュ�
 - [x] **`src/playback_manager.c`（約2,450行）の分割** `[優先度: 高]` *(対応完了)*
   - JPEG マーカ走査 & Exif パーサ / IFD1 サムネイル抽出、安全な GPU テクスチャ縮小生成、5 画面分（クイックレビュー・単写ズーム/PiP・グリッド・削除モーダル・トースト）の描画・入力が混在している。
   - Exif 読み取りとサムネイル抽出を `exif_reader.c`（または共通の `exif` モジュール）へ分離し、各ビューの描画・入力処理を整理またはファイル分割する (`src/playback_manager.c`, `include/playback_manager.h`)。
-- [ ] **`src/camera_stream.cpp`（約1,775行）の構造整理** `[優先度: 高]`
+- [x] **`src/camera_stream.cpp`（約1,775行）の構造整理** `[優先度: 高]` *(対応完了)*
   - `requestCompleted()`（約265行）を役割別メソッド（`handleViewfinderBuffer`, `handleStillBuffer`, `handleBurstFallback`, `applyAfControls` 等）に分割する。
   - `captureStillByModeSwitch()` の深いネストを早期リターンと RAII ガード（自動 `munmap` / `disconnect`）でフラット化する (`src/camera_stream.cpp`)。
 - [x] **`src/main.c` の `main()` 関数（約360行）の分割** `[優先度: 高]` *(対応完了)*

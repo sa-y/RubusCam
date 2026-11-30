@@ -14,6 +14,7 @@
 #include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #include <libcamera/control_ids.h>
@@ -37,6 +38,52 @@ bool decrementIfPositive(std::atomic<int> &counter) {
 struct MappedPlane {
   void *address = nullptr;
   size_t length = 0;
+};
+
+// Lightweight RAII guard that runs a cleanup functor on scope exit unless
+// dismissed.
+template <typename Fn> class ScopeGuard {
+public:
+  explicit ScopeGuard(Fn fn) : m_fn(std::move(fn)) {}
+  ~ScopeGuard() {
+    if (m_active) {
+      m_fn();
+    }
+  }
+  ScopeGuard(const ScopeGuard &) = delete;
+  ScopeGuard &operator=(const ScopeGuard &) = delete;
+
+  void dismiss() { m_active = false; }
+
+private:
+  Fn m_fn;
+  bool m_active = true;
+};
+
+// RAII wrapper for mmap/munmap of a DMA frame buffer plane.
+class ScopedMmap {
+public:
+  ScopedMmap(int fd, size_t length) : m_length(length) {
+    if (fd >= 0 && length > 0) {
+      m_address = ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_SHARED,
+                         fd, 0);
+    }
+  }
+  ~ScopedMmap() {
+    if (valid()) {
+      ::munmap(m_address, m_length);
+    }
+  }
+  ScopedMmap(const ScopedMmap &) = delete;
+  ScopedMmap &operator=(const ScopedMmap &) = delete;
+
+  bool valid() const { return m_address != nullptr && m_address != MAP_FAILED; }
+  void *data() const { return m_address; }
+  size_t length() const { return m_length; }
+
+private:
+  void *m_address = MAP_FAILED;
+  size_t m_length = 0;
 };
 
 // Approximate Raspberry Pi IMX708 / IMX219 Red & Blue colour gains for a given
@@ -217,17 +264,43 @@ struct CameraStream {
   void populateExposureStatus(CameraExposureStatus *out_status) const;
   void applyStartExposureControls(libcamera::ControlList &ctrls) const;
   void applyPendingExposureControls(libcamera::ControlList &ctrls);
-  void requestCompleted(libcamera::Request *request);
+
+  bool resolveMappedBuffer(libcamera::FrameBuffer *buffer, const void *&outData,
+                           size_t &outBytes) const;
+  bool createCapturedStill(const void *srcData, size_t bytesUsed, int width,
+                           int height, int stride, bool isBgr,
+                           CameraCapturedStill &outStill) const;
+  void releaseStillBufferLocked(const libcamera::FrameBuffer *stillBuf);
+  bool hasStillBufferInUseLocked() const;
+  void finishStillInFlightIfIdleLocked(bool checkBurstSingle);
+
   void unmapBuffers();
   bool allocateAndMapStreams();
   void teardownStreams();
+  void probeTargetStillSize(int &outStillW, int &outStillH) const;
+  void computeFittedViewfinderSize(int targetStillW, int targetStillH,
+                                   int &outVfW, int &outVfH) const;
+  bool tryConfigureDualStream(int targetStillW, int targetStillH, int targetVfW,
+                              int targetVfH);
+  bool configureSingleViewfinderStream(int targetStillW, int targetStillH,
+                                       int targetVfW, int targetVfH);
   bool configureDualOrSingleStream();
-  bool captureStillByModeSwitch(uint8_t *&outData, size_t &outSize,
-                                int &outWidth, int &outHeight, int &outStride,
-                                bool &outMemoryOrderIsBGR);
-  bool captureStillWithFallback(uint8_t *&outData, size_t &outSize,
-                                int &outWidth, int &outHeight, int &outStride,
-                                bool &outMemoryOrderIsBGR);
+
+  void updateRequestMetadata(const libcamera::ControlList &metadata);
+  void handleViewfinderBuffer(const libcamera::Request *request,
+                              const void *&outDataPtr, size_t &outBytesUsed);
+  bool handleStillBuffer(const libcamera::Request *request,
+                         std::chrono::steady_clock::time_point now);
+  void handleBurstFallback(const void *vfDataPtr, size_t vfBytesUsed,
+                           std::chrono::steady_clock::time_point now);
+  void attachPendingStillBuffer(libcamera::Request *request);
+  void prepareNextRequest(libcamera::Request *request, bool hadStillBuffer);
+  void applyAfControls(libcamera::ControlList &ctrls);
+  void requestCompleted(libcamera::Request *request);
+
+  bool captureSingleStillFrame(CameraCapturedStill &outStill);
+  bool captureStillByModeSwitch(CameraCapturedStill &outStill);
+  bool captureStillWithFallback(CameraCapturedStill &outStill);
 };
 
 void CameraStream::updateExposureMetadata(
@@ -594,117 +667,208 @@ bool CameraStream::allocateAndMapStreams() {
   return true;
 }
 
-bool CameraStream::configureDualOrSingleStream() {
-  // Step 1: Probe native maximum StillCapture resolution if not already known
-  int targetStillW = m_requestedStillWidth;
-  int targetStillH = m_requestedStillHeight;
+bool CameraStream::resolveMappedBuffer(libcamera::FrameBuffer *buffer,
+                                         const void *&outData,
+                                         size_t &outBytes) const {
+  outData = nullptr;
+  outBytes = 0;
+  if (!buffer || buffer->planes().empty()) {
+    return false;
+  }
+  const auto &plane = buffer->planes()[0];
+  auto mapIt = m_mappedBuffers.find(plane.fd.get());
+  if (mapIt == m_mappedBuffers.end()) {
+    return false;
+  }
+  size_t bytesUsed = buffer->metadata().planes()[0].bytesused;
+  if (bytesUsed == 0) {
+    bytesUsed = mapIt->second.length;
+  }
+  outData = mapIt->second.address;
+  outBytes = bytesUsed;
+  return outData != nullptr && outBytes > 0;
+}
 
-  if (targetStillW <= 0 || targetStillH <= 0) {
-    auto probeConfig =
-        m_camera->generateConfiguration({libcamera::StreamRole::StillCapture});
-    if (probeConfig && !probeConfig->empty()) {
-      targetStillW = probeConfig->at(0).size.width;
-      targetStillH = probeConfig->at(0).size.height;
-    } else {
-      targetStillW = m_requestedVfWidth > 0 ? m_requestedVfWidth : m_width;
-      targetStillH = m_requestedVfHeight > 0 ? m_requestedVfHeight : m_height;
+bool CameraStream::createCapturedStill(const void *srcData, size_t bytesUsed,
+                                         int width, int height, int stride,
+                                         bool isBgr,
+                                         CameraCapturedStill &outStill) const {
+  outStill = CameraCapturedStill{};
+  if (!srcData || bytesUsed == 0) {
+    return false;
+  }
+  uint8_t *heapCopy = static_cast<uint8_t *>(std::malloc(bytesUsed));
+  if (!heapCopy) {
+    return false;
+  }
+  std::memcpy(heapCopy, srcData, bytesUsed);
+  outStill.data = heapCopy;
+  outStill.size = bytesUsed;
+  outStill.width = width;
+  outStill.height = height;
+  outStill.stride = stride;
+  outStill.is_bgr = isBgr;
+  populateExposureStatus(&outStill.exp_status);
+  return true;
+}
+
+void CameraStream::releaseStillBufferLocked(
+    const libcamera::FrameBuffer *stillBuf) {
+  for (size_t i = 0; i < m_stillBuffers.size(); ++i) {
+    if (m_stillBuffers[i] == stillBuf && i < m_stillBufferInUse.size()) {
+      m_stillBufferInUse[i] = false;
+      break;
     }
   }
+}
 
+bool CameraStream::hasStillBufferInUseLocked() const {
+  for (bool u : m_stillBufferInUse) {
+    if (u) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void CameraStream::finishStillInFlightIfIdleLocked(bool checkBurstSingle) {
+  if (m_completedStills.empty() && !hasStillBufferInUseLocked() &&
+      !m_stillCapturePending.load() && !m_burstModeActive.load() &&
+      (!checkBurstSingle || !m_burstSinglePending.load())) {
+    m_asyncStillInFlight = false;
+    if (m_afSupported) {
+      m_afContinuousPending = true;
+    }
+  }
+}
+
+void CameraStream::probeTargetStillSize(int &outStillW, int &outStillH) const {
+  outStillW = m_requestedStillWidth;
+  outStillH = m_requestedStillHeight;
+
+  if (outStillW > 0 && outStillH > 0) {
+    return;
+  }
+
+  auto probeConfig =
+      m_camera->generateConfiguration({libcamera::StreamRole::StillCapture});
+  if (probeConfig && !probeConfig->empty()) {
+    outStillW = probeConfig->at(0).size.width;
+    outStillH = probeConfig->at(0).size.height;
+  } else {
+    outStillW = m_requestedVfWidth > 0 ? m_requestedVfWidth : m_width;
+    outStillH = m_requestedVfHeight > 0 ? m_requestedVfHeight : m_height;
+  }
+}
+
+void CameraStream::computeFittedViewfinderSize(int targetStillW,
+                                               int targetStillH, int &outVfW,
+                                               int &outVfH) const {
   // Fit Viewfinder resolution inside the requested preview bounding box
   // (m_requestedVfWidth x m_requestedVfHeight) while matching the exact aspect
   // ratio of StillCapture so ISP never crops the preview frame.
   int maxVfW = m_requestedVfWidth > 0 ? m_requestedVfWidth : m_width;
   int maxVfH = m_requestedVfHeight > 0 ? m_requestedVfHeight : m_height;
-  int targetVfW = maxVfW;
-  int targetVfH = maxVfH;
-  if (targetStillW > 0 && targetStillH > 0 && maxVfW > 0 && maxVfH > 0) {
-    const double stillAspect =
-        static_cast<double>(targetStillW) / static_cast<double>(targetStillH);
-    const double boxAspect =
-        static_cast<double>(maxVfW) / static_cast<double>(maxVfH);
-    if (boxAspect > stillAspect) {
-      targetVfH = maxVfH;
-      targetVfW = static_cast<int>(maxVfH * stillAspect + 0.5);
-    } else {
-      targetVfW = maxVfW;
-      targetVfH = static_cast<int>(maxVfW / stillAspect + 0.5);
-    }
-    // Align to even pixel dimensions for ISP/DMA compatibility
-    targetVfW = std::max(2, (targetVfW + 1) & ~1);
-    targetVfH = std::max(2, (targetVfH + 1) & ~1);
-    if (targetVfW > targetStillW) {
-      targetVfW = targetStillW;
-    }
-    if (targetVfH > targetStillH) {
-      targetVfH = targetStillH;
-    }
+  outVfW = maxVfW;
+  outVfH = maxVfH;
+
+  if (targetStillW <= 0 || targetStillH <= 0 || maxVfW <= 0 || maxVfH <= 0) {
+    return;
   }
 
-  // Step 2: Try Dual-Stream Configuration ({ StillCapture, Viewfinder })
-  // Note: On Raspberry Pi ISP (vc4/pisp), the higher-resolution stream must be
-  // Output 0.
-  bool canTryDual = (targetStillW >= targetVfW && targetStillH >= targetVfH) &&
-                    (targetStillW > targetVfW || targetStillH > targetVfH);
-
-  if (canTryDual) {
-    auto dualConfig =
-        m_camera->generateConfiguration({libcamera::StreamRole::StillCapture,
-                                         libcamera::StreamRole::Viewfinder});
-
-    if (dualConfig && dualConfig->size() >= 2) {
-      libcamera::StreamConfiguration &stillCfg = dualConfig->at(0);
-      stillCfg.size.width = targetStillW;
-      stillCfg.size.height = targetStillH;
-      stillCfg.pixelFormat = libcamera::formats::BGR888;
-      stillCfg.bufferCount =
-          1; // Minimize CMA footprint for reliable dual-stream allocation
-
-      libcamera::StreamConfiguration &vfCfg = dualConfig->at(1);
-      vfCfg.size.width = targetVfW;
-      vfCfg.size.height = targetVfH;
-      vfCfg.pixelFormat = libcamera::formats::BGR888;
-      vfCfg.bufferCount = kViewfinderBufferCount;
-
-      if (validateRgbCameraConfiguration(*dualConfig)) {
-        if (m_camera->configure(dualConfig.get()) == 0) {
-          m_config = std::move(dualConfig);
-          libcamera::StreamConfiguration &activeStillCfg = m_config->at(0);
-          libcamera::StreamConfiguration &activeVfCfg = m_config->at(1);
-
-          m_stillStream = activeStillCfg.stream();
-          m_stillWidth = activeStillCfg.size.width;
-          m_stillHeight = activeStillCfg.size.height;
-          m_stillStride = activeStillCfg.stride;
-          m_stillMemoryOrderIsBGR =
-              (activeStillCfg.pixelFormat == libcamera::formats::RGB888);
-
-          m_stream = activeVfCfg.stream();
-          m_width = activeVfCfg.size.width;
-          m_height = activeVfCfg.size.height;
-          m_stride = activeVfCfg.stride;
-          m_memoryOrderIsBGR =
-              (activeVfCfg.pixelFormat == libcamera::formats::RGB888);
-          m_dualStreamActive = true;
-
-          if (allocateAndMapStreams()) {
-            APP_LOG_INFO("[-] マルチストリーム構成 (2系統同時) を有効化しました:");
-            APP_LOG_INFO("    * Viewfinder : %dx%d (%s, Stride: %d)", m_width,
-                         m_height, activeVfCfg.pixelFormat.toString().c_str(),
-                         m_stride);
-            APP_LOG_INFO("    * Still      : %dx%d (%s, Stride: %d)",
-                         m_stillWidth, m_stillHeight,
-                         activeStillCfg.pixelFormat.toString().c_str(),
-                         m_stillStride);
-            return true;
-          }
-          m_dualStreamActive = false;
-        }
-      }
-    }
+  const double stillAspect =
+      static_cast<double>(targetStillW) / static_cast<double>(targetStillH);
+  const double boxAspect =
+      static_cast<double>(maxVfW) / static_cast<double>(maxVfH);
+  if (boxAspect > stillAspect) {
+    outVfH = maxVfH;
+    outVfW = static_cast<int>(maxVfH * stillAspect + 0.5);
+  } else {
+    outVfW = maxVfW;
+    outVfH = static_cast<int>(maxVfW / stillAspect + 0.5);
   }
 
-  // Step 3: Single-Stream Viewfinder configuration + Mode-Switch Still Capture
+  // Align to even pixel dimensions for ISP/DMA compatibility
+  outVfW = std::max(2, (outVfW + 1) & ~1);
+  outVfH = std::max(2, (outVfH + 1) & ~1);
+  if (outVfW > targetStillW) {
+    outVfW = targetStillW;
+  }
+  if (outVfH > targetStillH) {
+    outVfH = targetStillH;
+  }
+}
+
+bool CameraStream::tryConfigureDualStream(int targetStillW, int targetStillH,
+                                          int targetVfW, int targetVfH) {
+  // On Raspberry Pi ISP (vc4/pisp), the higher-resolution stream must be Output 0.
+  const bool canTryDual = (targetStillW >= targetVfW && targetStillH >= targetVfH) &&
+                          (targetStillW > targetVfW || targetStillH > targetVfH);
+  if (!canTryDual) {
+    return false;
+  }
+
+  auto dualConfig =
+      m_camera->generateConfiguration({libcamera::StreamRole::StillCapture,
+                                       libcamera::StreamRole::Viewfinder});
+  if (!dualConfig || dualConfig->size() < 2) {
+    return false;
+  }
+
+  libcamera::StreamConfiguration &stillCfg = dualConfig->at(0);
+  stillCfg.size.width = targetStillW;
+  stillCfg.size.height = targetStillH;
+  stillCfg.pixelFormat = libcamera::formats::BGR888;
+  stillCfg.bufferCount =
+      1; // Minimize CMA footprint for reliable dual-stream allocation
+
+  libcamera::StreamConfiguration &vfCfg = dualConfig->at(1);
+  vfCfg.size.width = targetVfW;
+  vfCfg.size.height = targetVfH;
+  vfCfg.pixelFormat = libcamera::formats::BGR888;
+  vfCfg.bufferCount = kViewfinderBufferCount;
+
+  if (!validateRgbCameraConfiguration(*dualConfig) ||
+      m_camera->configure(dualConfig.get()) != 0) {
+    return false;
+  }
+
+  m_config = std::move(dualConfig);
+  libcamera::StreamConfiguration &activeStillCfg = m_config->at(0);
+  libcamera::StreamConfiguration &activeVfCfg = m_config->at(1);
+
+  m_stillStream = activeStillCfg.stream();
+  m_stillWidth = activeStillCfg.size.width;
+  m_stillHeight = activeStillCfg.size.height;
+  m_stillStride = activeStillCfg.stride;
+  m_stillMemoryOrderIsBGR =
+      (activeStillCfg.pixelFormat == libcamera::formats::RGB888);
+
+  m_stream = activeVfCfg.stream();
+  m_width = activeVfCfg.size.width;
+  m_height = activeVfCfg.size.height;
+  m_stride = activeVfCfg.stride;
+  m_memoryOrderIsBGR = (activeVfCfg.pixelFormat == libcamera::formats::RGB888);
+  m_dualStreamActive = true;
+
+  if (!allocateAndMapStreams()) {
+    m_dualStreamActive = false;
+    return false;
+  }
+
+  APP_LOG_INFO("[-] マルチストリーム構成 (2系統同時) を有効化しました:");
+  APP_LOG_INFO("    * Viewfinder : %dx%d (%s, Stride: %d)", m_width, m_height,
+               activeVfCfg.pixelFormat.toString().c_str(), m_stride);
+  APP_LOG_INFO("    * Still      : %dx%d (%s, Stride: %d)", m_stillWidth,
+               m_stillHeight, activeStillCfg.pixelFormat.toString().c_str(),
+               m_stillStride);
+  return true;
+}
+
+bool CameraStream::configureSingleViewfinderStream(int targetStillW,
+                                                   int targetStillH,
+                                                   int targetVfW,
+                                                   int targetVfH) {
   m_dualStreamActive = false;
   m_config =
       m_camera->generateConfiguration({libcamera::StreamRole::Viewfinder});
@@ -752,17 +916,27 @@ bool CameraStream::configureDualOrSingleStream() {
                streamConfig.pixelFormat.toString().c_str(), m_stride);
   APP_LOG_INFO("    * Still      : %dx%d (目標解像度)", m_stillWidth,
                m_stillHeight);
-
   return true;
 }
 
-void CameraStream::requestCompleted(libcamera::Request *request) {
-  if (request->status() == libcamera::Request::RequestCancelled || !m_running) {
-    return;
-  }
+bool CameraStream::configureDualOrSingleStream() {
+  int targetStillW = 0;
+  int targetStillH = 0;
+  probeTargetStillSize(targetStillW, targetStillH);
 
-  // Update AF state, lens position & exposure metadata if present
-  const libcamera::ControlList &metadata = request->metadata();
+  int targetVfW = 0;
+  int targetVfH = 0;
+  computeFittedViewfinderSize(targetStillW, targetStillH, targetVfW, targetVfH);
+
+  if (tryConfigureDualStream(targetStillW, targetStillH, targetVfW, targetVfH)) {
+    return true;
+  }
+  return configureSingleViewfinderStream(targetStillW, targetStillH, targetVfW,
+                                         targetVfH);
+}
+
+void CameraStream::updateRequestMetadata(
+    const libcamera::ControlList &metadata) {
   if (const auto afState = metadata.get(libcamera::controls::AfState)) {
     m_afState = *afState;
     if ((*afState == libcamera::controls::AfStateFocused ||
@@ -776,147 +950,170 @@ void CameraStream::requestCompleted(libcamera::Request *request) {
     m_hasLensPosition = true;
   }
   updateExposureMetadata(metadata);
+}
+
+void CameraStream::handleViewfinderBuffer(const libcamera::Request *request,
+                                          const void *&outDataPtr,
+                                          size_t &outBytesUsed) {
+  outDataPtr = nullptr;
+  outBytesUsed = 0;
 
   const auto &buffers = request->buffers();
-
-  // 1. Extract Viewfinder (preview) image data
-  const void *vfDataPtr = nullptr;
-  size_t vfBytesUsed = 0;
   auto vfIt = buffers.find(m_stream);
-  if (vfIt != buffers.end()) {
-    libcamera::FrameBuffer *buffer = vfIt->second;
-    const auto &plane = buffer->planes()[0];
-    auto mapIt = m_mappedBuffers.find(plane.fd.get());
-    if (mapIt != m_mappedBuffers.end()) {
-      const void *dataPtr = mapIt->second.address;
-      size_t bytesUsed = buffer->metadata().planes()[0].bytesused;
-      if (bytesUsed == 0) {
-        bytesUsed = mapIt->second.length;
-      }
-      vfDataPtr = dataPtr;
-      vfBytesUsed = bytesUsed;
-
-      {
-        std::lock_guard<std::mutex> lock(m_frameMutex);
-        if (m_latestFrame.size() < bytesUsed) {
-          m_latestFrame.resize(bytesUsed);
-        }
-        std::memcpy(m_latestFrame.data(), dataPtr, bytesUsed);
-        m_frameSequence++;
-        m_hasNewFrame = true;
-      }
-    }
+  if (vfIt == buffers.end()) {
+    return;
   }
 
-  // 2. Extract high-resolution StillCapture image data if present in this
-  // request
-  bool hadStillBuffer = false;
-  auto now = std::chrono::steady_clock::now();
-  if (m_dualStreamActive && m_stillStream) {
-    auto stillIt = buffers.find(m_stillStream);
-    if (stillIt != buffers.end()) {
-      hadStillBuffer = true;
-      libcamera::FrameBuffer *stillBuf = stillIt->second;
-      const auto &plane = stillBuf->planes()[0];
-      auto mapIt = m_mappedBuffers.find(plane.fd.get());
-      if (mapIt != m_mappedBuffers.end()) {
-        const void *dataPtr = mapIt->second.address;
-        size_t bytesUsed = stillBuf->metadata().planes()[0].bytesused;
-        if (bytesUsed == 0) {
-          bytesUsed = mapIt->second.length;
-        }
-
-        std::lock_guard<std::mutex> lock(m_stillMutex);
-        for (size_t i = 0; i < m_stillBuffers.size(); ++i) {
-          if (m_stillBuffers[i] == stillBuf && i < m_stillBufferInUse.size()) {
-            m_stillBufferInUse[i] = false;
-            break;
-          }
-        }
-
-        if (m_completedStills.size() < kMaxCompletedStills) {
-          uint8_t *heapCopy = static_cast<uint8_t *>(std::malloc(bytesUsed));
-          if (heapCopy) {
-            std::memcpy(heapCopy, dataPtr, bytesUsed);
-            CameraCapturedStill item{};
-            item.data = heapCopy;
-            item.size = bytesUsed;
-            item.width = m_stillWidth;
-            item.height = m_stillHeight;
-            item.stride = m_stillStride;
-            item.is_bgr = m_stillMemoryOrderIsBGR;
-            populateExposureStatus(&item.exp_status);
-            m_completedStills.push_back(item);
-            m_lastBurstFrameTime = now;
-            m_burstSinglePending = false;
-          }
-        }
-      } else {
-        std::lock_guard<std::mutex> lock(m_stillMutex);
-        for (size_t i = 0; i < m_stillBuffers.size(); ++i) {
-          if (m_stillBuffers[i] == stillBuf && i < m_stillBufferInUse.size()) {
-            m_stillBufferInUse[i] = false;
-            break;
-          }
-        }
-      }
-    }
+  const void *dataPtr = nullptr;
+  size_t bytesUsed = 0;
+  if (!resolveMappedBuffer(vfIt->second, dataPtr, bytesUsed)) {
+    return;
   }
 
-  // 2b. Continuous Burst capture fallback via Viewfinder ring buffer when
-  // single-stream mode is active or dual-stream StillCapture did not fire
-  if (!hadStillBuffer && vfDataPtr != nullptr && vfBytesUsed > 0 &&
-      (m_burstModeActive.load() || m_burstSinglePending.load())) {
-    std::lock_guard<std::mutex> lock(m_stillMutex);
-    if (m_burstModeActive.load() || m_burstSinglePending.load()) {
-      bool useVfForBurst =
-          (!m_dualStreamActive || !m_stillStream || m_stillBuffers.empty());
-      if (!useVfForBurst) {
-        auto sinceStartMs =
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                now - m_burstStartTime)
-                .count();
-        auto sinceLastMs =
-            (m_lastBurstFrameTime.time_since_epoch().count() > 0)
-                ? std::chrono::duration_cast<std::chrono::milliseconds>(
-                      now - m_lastBurstFrameTime)
-                      .count()
-                : sinceStartMs;
-        if (sinceStartMs >= 220 && sinceLastMs >= 220) {
-          useVfForBurst = true;
-        }
-      }
+  outDataPtr = dataPtr;
+  outBytesUsed = bytesUsed;
 
-      if (useVfForBurst) {
-        bool intervalReady =
-            m_burstSinglePending.load() ||
-            (m_lastBurstFrameTime.time_since_epoch().count() == 0) ||
-            (std::chrono::duration_cast<std::chrono::milliseconds>(
-                 now - m_lastBurstFrameTime)
-                 .count() >= 125); // ~8 FPS burst rate
-        if (intervalReady && m_completedStills.size() < kMaxCompletedStills) {
-          uint8_t *heapCopy = static_cast<uint8_t *>(std::malloc(vfBytesUsed));
-          if (heapCopy) {
-            std::memcpy(heapCopy, vfDataPtr, vfBytesUsed);
-            CameraCapturedStill item{};
-            item.data = heapCopy;
-            item.size = vfBytesUsed;
-            item.width = m_width;
-            item.height = m_height;
-            item.stride = m_stride;
-            item.is_bgr = m_memoryOrderIsBGR;
-            populateExposureStatus(&item.exp_status);
-            m_completedStills.push_back(item);
-            m_lastBurstFrameTime = now;
-            m_burstSinglePending = false;
-            m_asyncStillInFlight = true;
-          }
-        }
-      }
-    }
+  std::lock_guard<std::mutex> lock(m_frameMutex);
+  if (m_latestFrame.size() < bytesUsed) {
+    m_latestFrame.resize(bytesUsed);
+  }
+  std::memcpy(m_latestFrame.data(), dataPtr, bytesUsed);
+  m_frameSequence++;
+  m_hasNewFrame = true;
+}
+
+bool CameraStream::handleStillBuffer(
+    const libcamera::Request *request,
+    std::chrono::steady_clock::time_point now) {
+  if (!m_dualStreamActive || !m_stillStream) {
+    return false;
   }
 
-  // 3. Re-prepare request for continuous streaming
+  const auto &buffers = request->buffers();
+  auto stillIt = buffers.find(m_stillStream);
+  if (stillIt == buffers.end()) {
+    return false;
+  }
+
+  libcamera::FrameBuffer *stillBuf = stillIt->second;
+  const void *dataPtr = nullptr;
+  size_t bytesUsed = 0;
+  const bool hasData = resolveMappedBuffer(stillBuf, dataPtr, bytesUsed);
+
+  std::lock_guard<std::mutex> lock(m_stillMutex);
+  releaseStillBufferLocked(stillBuf);
+  if (!hasData || m_completedStills.size() >= kMaxCompletedStills) {
+    return true;
+  }
+
+  CameraCapturedStill item{};
+  if (createCapturedStill(dataPtr, bytesUsed, m_stillWidth, m_stillHeight,
+                          m_stillStride, m_stillMemoryOrderIsBGR, item)) {
+    m_completedStills.push_back(item);
+    m_lastBurstFrameTime = now;
+    m_burstSinglePending = false;
+  }
+  return true;
+}
+
+void CameraStream::handleBurstFallback(
+    const void *vfDataPtr, size_t vfBytesUsed,
+    std::chrono::steady_clock::time_point now) {
+  if (!vfDataPtr || vfBytesUsed == 0 ||
+      (!m_burstModeActive.load() && !m_burstSinglePending.load())) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lock(m_stillMutex);
+  if (!m_burstModeActive.load() && !m_burstSinglePending.load()) {
+    return;
+  }
+
+  bool useVfForBurst =
+      (!m_dualStreamActive || !m_stillStream || m_stillBuffers.empty());
+  if (!useVfForBurst) {
+    auto sinceStartMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now -
+                                                              m_burstStartTime)
+            .count();
+    auto sinceLastMs =
+        (m_lastBurstFrameTime.time_since_epoch().count() > 0)
+            ? std::chrono::duration_cast<std::chrono::milliseconds>(
+                  now - m_lastBurstFrameTime)
+                  .count()
+            : sinceStartMs;
+    if (sinceStartMs >= 220 && sinceLastMs >= 220) {
+      useVfForBurst = true;
+    }
+  }
+  if (!useVfForBurst) {
+    return;
+  }
+
+  const bool intervalReady =
+      m_burstSinglePending.load() ||
+      (m_lastBurstFrameTime.time_since_epoch().count() == 0) ||
+      (std::chrono::duration_cast<std::chrono::milliseconds>(
+           now - m_lastBurstFrameTime)
+           .count() >= 125); // ~8 FPS burst rate
+  if (!intervalReady || m_completedStills.size() >= kMaxCompletedStills) {
+    return;
+  }
+
+  CameraCapturedStill item{};
+  if (createCapturedStill(vfDataPtr, vfBytesUsed, m_width, m_height, m_stride,
+                          m_memoryOrderIsBGR, item)) {
+    m_completedStills.push_back(item);
+    m_lastBurstFrameTime = now;
+    m_burstSinglePending = false;
+    m_asyncStillInFlight = true;
+  }
+}
+
+void CameraStream::attachPendingStillBuffer(libcamera::Request *request) {
+  if (!m_dualStreamActive || !m_stillStream || m_stillBuffers.empty()) {
+    return;
+  }
+
+  const bool singleReq = m_stillCapturePending.exchange(false);
+  const bool burstReq = m_burstModeActive.load();
+  if (!singleReq && !burstReq) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lock(m_stillMutex);
+  if (m_completedStills.size() >= kMaxCompletedStills - 1) {
+    if (singleReq) {
+      m_stillCapturePending = true;
+    }
+    return;
+  }
+
+  int freeIdx = -1;
+  for (size_t i = 0; i < m_stillBuffers.size() && i < m_stillBufferInUse.size();
+       ++i) {
+    if (!m_stillBufferInUse[i]) {
+      freeIdx = static_cast<int>(i);
+      break;
+    }
+  }
+  if (freeIdx < 0) {
+    if (singleReq) {
+      m_stillCapturePending = true;
+    }
+    return;
+  }
+
+  if (request->addBuffer(m_stillStream, m_stillBuffers[freeIdx]) == 0) {
+    m_stillBufferInUse[freeIdx] = true;
+    m_asyncStillInFlight = true;
+  } else if (singleReq) {
+    m_stillCapturePending = true;
+  }
+}
+
+void CameraStream::prepareNextRequest(libcamera::Request *request,
+                                      bool hadStillBuffer) {
   if (hadStillBuffer) {
     // Clear all attached buffers so the next cycle returns to Viewfinder-only
     request->reuse();
@@ -928,108 +1125,216 @@ void CameraStream::requestCompleted(libcamera::Request *request) {
     request->reuse(libcamera::Request::ReuseBuffers);
   }
 
-  // Attach on-demand StillCapture buffer if a single still or burst capture is
-  // active
-  if (m_dualStreamActive && m_stillStream && !m_stillBuffers.empty()) {
-    bool singleReq = m_stillCapturePending.exchange(false);
-    bool burstReq = m_burstModeActive.load();
-    if (singleReq || burstReq) {
-      std::lock_guard<std::mutex> lock(m_stillMutex);
-      if (m_completedStills.size() < kMaxCompletedStills - 1) {
-        int freeIdx = -1;
-        for (size_t i = 0;
-             i < m_stillBuffers.size() && i < m_stillBufferInUse.size(); ++i) {
-          if (!m_stillBufferInUse[i]) {
-            freeIdx = static_cast<int>(i);
-            break;
-          }
-        }
-        if (freeIdx >= 0) {
-          if (request->addBuffer(m_stillStream, m_stillBuffers[freeIdx]) == 0) {
-            m_stillBufferInUse[freeIdx] = true;
-            m_asyncStillInFlight = true;
-          } else if (singleReq) {
-            m_stillCapturePending = true;
-          }
-        } else if (singleReq) {
-          m_stillCapturePending = true;
-        }
-      } else if (singleReq) {
-        m_stillCapturePending = true;
-      }
-    }
+  attachPendingStillBuffer(request);
+}
+
+void CameraStream::applyAfControls(libcamera::ControlList &ctrls) {
+  if (!m_afSupported) {
+    return;
   }
 
-  // Apply autofocus controls if requested
-  if (m_afSupported) {
-    if (m_afTriggerPending.exchange(false)) {
-      const auto &camCtrls = m_camera->controls();
-      const bool hasAfMetering =
-          camCtrls.find(&libcamera::controls::AfMetering) != camCtrls.end();
-      const bool hasAfWindows =
-          camCtrls.find(&libcamera::controls::AfWindows) != camCtrls.end();
+  if (m_afTriggerPending.exchange(false)) {
+    const auto &camCtrls = m_camera->controls();
+    const bool hasAfMetering =
+        camCtrls.find(&libcamera::controls::AfMetering) != camCtrls.end();
+    const bool hasAfWindows =
+        camCtrls.find(&libcamera::controls::AfWindows) != camCtrls.end();
 
-      if (m_afUseCustomWindow.load() && hasAfMetering && hasAfWindows) {
-        if (const auto maxCropOpt = m_camera->properties().get(
-                libcamera::properties::ScalerCropMaximum)) {
-          libcamera::Rectangle sensorRect = *maxCropOpt;
-          if (sensorRect.width > 0 && sensorRect.height > 0) {
-            float nx = std::clamp(m_afNormX.load(), 0.05f, 0.95f);
-            float ny = std::clamp(m_afNormY.load(), 0.05f, 0.95f);
-            unsigned int winW = std::max(64u, sensorRect.width / 6);
-            unsigned int winH = std::max(64u, sensorRect.height / 6);
-            int winX = sensorRect.x + static_cast<int>(nx * sensorRect.width) -
-                       static_cast<int>(winW / 2);
-            int winY = sensorRect.y + static_cast<int>(ny * sensorRect.height) -
-                       static_cast<int>(winH / 2);
-            winX = std::clamp(winX, sensorRect.x,
-                              sensorRect.x +
-                                  static_cast<int>(sensorRect.width - winW));
-            winY = std::clamp(winY, sensorRect.y,
-                              sensorRect.y +
-                                  static_cast<int>(sensorRect.height - winH));
-            libcamera::Rectangle afWin(winX, winY, winW, winH);
-            libcamera::Rectangle windows[1] = {afWin};
-            request->controls().set(libcamera::controls::AfMetering,
-                                    libcamera::controls::AfMeteringWindows);
-            request->controls().set(libcamera::controls::AfWindows, windows);
-          }
+    if (m_afUseCustomWindow.load() && hasAfMetering && hasAfWindows) {
+      if (const auto maxCropOpt = m_camera->properties().get(
+              libcamera::properties::ScalerCropMaximum)) {
+        libcamera::Rectangle sensorRect = *maxCropOpt;
+        if (sensorRect.width > 0 && sensorRect.height > 0) {
+          float nx = std::clamp(m_afNormX.load(), 0.05f, 0.95f);
+          float ny = std::clamp(m_afNormY.load(), 0.05f, 0.95f);
+          unsigned int winW = std::max(64u, sensorRect.width / 6);
+          unsigned int winH = std::max(64u, sensorRect.height / 6);
+          int winX = sensorRect.x + static_cast<int>(nx * sensorRect.width) -
+                     static_cast<int>(winW / 2);
+          int winY = sensorRect.y + static_cast<int>(ny * sensorRect.height) -
+                     static_cast<int>(winH / 2);
+          winX = std::clamp(winX, sensorRect.x,
+                            sensorRect.x +
+                                static_cast<int>(sensorRect.width - winW));
+          winY = std::clamp(winY, sensorRect.y,
+                            sensorRect.y +
+                                static_cast<int>(sensorRect.height - winH));
+          libcamera::Rectangle afWin(winX, winY, winW, winH);
+          libcamera::Rectangle windows[1] = {afWin};
+          ctrls.set(libcamera::controls::AfMetering,
+                    libcamera::controls::AfMeteringWindows);
+          ctrls.set(libcamera::controls::AfWindows, windows);
         }
-      } else if (hasAfMetering) {
-        request->controls().set(libcamera::controls::AfMetering,
-                                libcamera::controls::AfMeteringAuto);
       }
-
-      request->controls().set(libcamera::controls::AfMode,
-                              libcamera::controls::AfModeAuto);
-      request->controls().set(libcamera::controls::AfTrigger,
-                              libcamera::controls::AfTriggerStart);
-    } else if (m_afContinuousPending.exchange(false)) {
-      const auto &camCtrls = m_camera->controls();
-      if (!m_afUseCustomWindow.load() &&
-          camCtrls.find(&libcamera::controls::AfMetering) != camCtrls.end()) {
-        request->controls().set(libcamera::controls::AfMetering,
-                                libcamera::controls::AfMeteringAuto);
-      }
-      request->controls().set(libcamera::controls::AfMode,
-                              libcamera::controls::AfModeContinuous);
+    } else if (hasAfMetering) {
+      ctrls.set(libcamera::controls::AfMetering,
+                libcamera::controls::AfMeteringAuto);
     }
+
+    ctrls.set(libcamera::controls::AfMode, libcamera::controls::AfModeAuto);
+    ctrls.set(libcamera::controls::AfTrigger,
+              libcamera::controls::AfTriggerStart);
+  } else if (m_afContinuousPending.exchange(false)) {
+    const auto &camCtrls = m_camera->controls();
+    if (!m_afUseCustomWindow.load() &&
+        camCtrls.find(&libcamera::controls::AfMetering) != camCtrls.end()) {
+      ctrls.set(libcamera::controls::AfMetering,
+                libcamera::controls::AfMeteringAuto);
+    }
+    ctrls.set(libcamera::controls::AfMode,
+              libcamera::controls::AfModeContinuous);
+  }
+}
+
+void CameraStream::requestCompleted(libcamera::Request *request) {
+  if (request->status() == libcamera::Request::RequestCancelled || !m_running) {
+    return;
   }
 
-  // Apply only the modified exposure controls across the request ring
+  updateRequestMetadata(request->metadata());
+
+  const void *vfDataPtr = nullptr;
+  size_t vfBytesUsed = 0;
+  handleViewfinderBuffer(request, vfDataPtr, vfBytesUsed);
+
+  const auto now = std::chrono::steady_clock::now();
+  const bool hadStillBuffer = handleStillBuffer(request, now);
+  if (!hadStillBuffer) {
+    handleBurstFallback(vfDataPtr, vfBytesUsed, now);
+  }
+
+  prepareNextRequest(request, hadStillBuffer);
+  applyAfControls(request->controls());
   applyPendingExposureControls(request->controls());
 
   m_camera->queueRequest(request);
 }
 
-bool CameraStream::captureStillByModeSwitch(uint8_t *&outData, size_t &outSize,
-                                            int &outWidth, int &outHeight,
-                                            int &outStride,
-                                            bool &outMemoryOrderIsBGR) {
-  outData = nullptr;
-  outSize = 0;
-  if (!m_camera)
+bool CameraStream::captureSingleStillFrame(CameraCapturedStill &outStill) {
+  outStill = CameraCapturedStill{};
+
+  auto stillConfig =
+      m_camera->generateConfiguration({libcamera::StreamRole::StillCapture});
+  if (!stillConfig || stillConfig->empty()) {
     return false;
+  }
+
+  libcamera::StreamConfiguration &sc = stillConfig->at(0);
+  if (m_requestedStillWidth > 0 && m_requestedStillHeight > 0) {
+    sc.size.width = m_requestedStillWidth;
+    sc.size.height = m_requestedStillHeight;
+  }
+  sc.pixelFormat = libcamera::formats::BGR888;
+  sc.bufferCount = 1;
+
+  if (!validateRgbCameraConfiguration(*stillConfig) ||
+      m_camera->configure(stillConfig.get()) != 0) {
+    return false;
+  }
+
+  m_stillWidth = sc.size.width;
+  m_stillHeight = sc.size.height;
+
+  libcamera::Stream *stillStream = sc.stream();
+  auto allocator =
+      std::make_unique<libcamera::FrameBufferAllocator>(m_camera);
+  if (allocator->allocate(stillStream) < 0) {
+    return false;
+  }
+
+  const auto &buffers = allocator->buffers(stillStream);
+  if (buffers.empty()) {
+    return false;
+  }
+
+  const auto &buf = buffers[0];
+  const auto &plane = buf->planes()[0];
+  ScopedMmap mapped(plane.fd.get(), plane.length);
+  if (!mapped.valid()) {
+    return false;
+  }
+
+  auto req = m_camera->createRequest();
+  if (!req || req->addBuffer(stillStream, buf.get()) != 0) {
+    return false;
+  }
+
+  std::mutex capMtx;
+  std::condition_variable capCv;
+  bool done = false;
+
+  struct StillCallbackHelper {
+    CameraStream *self;
+    std::mutex *mtx;
+    std::condition_variable *cv;
+    bool *doneFlag;
+    void onComplete(libcamera::Request *r) {
+      if (r->status() == libcamera::Request::RequestCancelled) {
+        return;
+      }
+      self->updateExposureMetadata(r->metadata());
+      {
+        std::lock_guard<std::mutex> lk(*mtx);
+        *doneFlag = true;
+      }
+      cv->notify_one();
+    }
+  } helper{this, &capMtx, &capCv, &done};
+
+  m_camera->requestCompleted.connect(&helper, &StillCallbackHelper::onComplete);
+  ScopeGuard disconnectGuard([&] {
+    m_camera->requestCompleted.disconnect(&helper,
+                                          &StillCallbackHelper::onComplete);
+  });
+
+  libcamera::ControlList startControls(m_camera->controls());
+  if (m_afSupported && m_hasLensPosition.load()) {
+    startControls.set(libcamera::controls::AfMode,
+                      libcamera::controls::AfModeManual);
+    startControls.set(libcamera::controls::LensPosition,
+                      m_lastLensPosition.load());
+  }
+  applyStartExposureControls(startControls);
+
+  if (m_camera->start(&startControls) != 0) {
+    return false;
+  }
+  ScopeGuard stopCameraGuard([this] { m_camera->stop(); });
+
+  m_camera->queueRequest(req.get());
+  {
+    int64_t waitMs =
+        std::max<int64_t>(3000, m_shutterUsSetting.load() / 1000 + 2500);
+    std::unique_lock<std::mutex> lk(capMtx);
+    capCv.wait_for(lk, std::chrono::milliseconds(waitMs), [&] { return done; });
+  }
+
+  if (!done) {
+    return false;
+  }
+
+  size_t bytesUsed = buf->metadata().planes()[0].bytesused;
+  if (bytesUsed == 0) {
+    bytesUsed = mapped.length();
+  }
+  // DRM/libcamera formats::RGB888 stores bytes in memory as [B, G, R]
+  // (SDL_PIXELFORMAT_BGR24).
+  const bool isBgr = (sc.pixelFormat == libcamera::formats::RGB888);
+  if (!createCapturedStill(mapped.data(), bytesUsed, sc.size.width,
+                           sc.size.height, sc.stride, isBgr, outStill)) {
+    return false;
+  }
+
+  m_stillWidth = outStill.width;
+  m_stillHeight = outStill.height;
+  return true;
+}
+
+bool CameraStream::captureStillByModeSwitch(CameraCapturedStill &outStill) {
+  outStill = CameraCapturedStill{};
+  if (!m_camera) {
+    return false;
+  }
 
   // 1. Stop current Viewfinder streaming
   m_running = false;
@@ -1037,130 +1342,22 @@ bool CameraStream::captureStillByModeSwitch(uint8_t *&outData, size_t &outSize,
   m_camera->requestCompleted.disconnect(this, &CameraStream::requestCompleted);
   teardownStreams();
 
-  // 2. Generate and configure StillCapture stream
-  bool captured = false;
-  auto stillConfig =
-      m_camera->generateConfiguration({libcamera::StreamRole::StillCapture});
-  if (stillConfig && !stillConfig->empty()) {
-    libcamera::StreamConfiguration &sc = stillConfig->at(0);
-    if (m_requestedStillWidth > 0 && m_requestedStillHeight > 0) {
-      sc.size.width = m_requestedStillWidth;
-      sc.size.height = m_requestedStillHeight;
+  // 2. Ensure Viewfinder stream is restored and restarted on return
+  ScopeGuard restorePreview([this] {
+    if (configureDualOrSingleStream()) {
+      m_camera->requestCompleted.connect(this, &CameraStream::requestCompleted);
+      camera_stream_start(this);
+    } else {
+      APP_LOG_ERROR("[エラー] プレビューストリームへの復帰に失敗しました。");
     }
-    sc.pixelFormat = libcamera::formats::BGR888;
-    sc.bufferCount = 1;
+  });
 
-    if (validateRgbCameraConfiguration(*stillConfig) &&
-        m_camera->configure(stillConfig.get()) == 0) {
-      m_stillWidth = sc.size.width;
-      m_stillHeight = sc.size.height;
-      libcamera::Stream *stillStream = sc.stream();
-      auto allocator =
-          std::make_unique<libcamera::FrameBufferAllocator>(m_camera);
-      if (allocator->allocate(stillStream) >= 0) {
-        const auto &buffers = allocator->buffers(stillStream);
-        if (!buffers.empty()) {
-          const auto &buf = buffers[0];
-          const auto &plane = buf->planes()[0];
-          void *addr = mmap(nullptr, plane.length, PROT_READ | PROT_WRITE,
-                            MAP_SHARED, plane.fd.get(), 0);
-          if (addr != MAP_FAILED) {
-            auto req = m_camera->createRequest();
-            if (req && req->addBuffer(stillStream, buf.get()) == 0) {
-              std::mutex capMtx;
-              std::condition_variable capCv;
-              bool done = false;
-
-              struct StillCallbackHelper {
-                CameraStream *self;
-                std::mutex *mtx;
-                std::condition_variable *cv;
-                bool *doneFlag;
-                void onComplete(libcamera::Request *r) {
-                  if (r->status() == libcamera::Request::RequestCancelled)
-                    return;
-                  self->updateExposureMetadata(r->metadata());
-                  {
-                    std::lock_guard<std::mutex> lk(*mtx);
-                    *doneFlag = true;
-                  }
-                  cv->notify_one();
-                }
-              } helper{this, &capMtx, &capCv, &done};
-
-              m_camera->requestCompleted.connect(
-                  &helper, &StillCallbackHelper::onComplete);
-
-              libcamera::ControlList startControls(m_camera->controls());
-              if (m_afSupported && m_hasLensPosition.load()) {
-                startControls.set(libcamera::controls::AfMode,
-                                  libcamera::controls::AfModeManual);
-                startControls.set(libcamera::controls::LensPosition,
-                                  m_lastLensPosition.load());
-              }
-              applyStartExposureControls(startControls);
-
-              if (m_camera->start(&startControls) == 0) {
-                m_camera->queueRequest(req.get());
-                {
-                  int64_t waitMs = std::max<int64_t>(
-                      3000, m_shutterUsSetting.load() / 1000 + 2500);
-                  std::unique_lock<std::mutex> lk(capMtx);
-                  capCv.wait_for(lk, std::chrono::milliseconds(waitMs),
-                                 [&] { return done; });
-                }
-                if (done) {
-                  size_t bytesUsed = buf->metadata().planes()[0].bytesused;
-                  if (bytesUsed == 0) {
-                    bytesUsed = plane.length;
-                  }
-                  uint8_t *heapCopy =
-                      static_cast<uint8_t *>(std::malloc(bytesUsed));
-                  if (heapCopy) {
-                    std::memcpy(heapCopy, addr, bytesUsed);
-                    outData = heapCopy;
-                    outSize = bytesUsed;
-                    outWidth = sc.size.width;
-                    outHeight = sc.size.height;
-                    outStride = sc.stride;
-                    // DRM/libcamera formats::RGB888 stores bytes in memory as
-                    // [B, G, R] (SDL_PIXELFORMAT_BGR24).
-                    outMemoryOrderIsBGR =
-                        (sc.pixelFormat == libcamera::formats::RGB888);
-                    m_stillWidth = outWidth;
-                    m_stillHeight = outHeight;
-                    captured = true;
-                  }
-                }
-                m_camera->stop();
-              }
-              m_camera->requestCompleted.disconnect(
-                  &helper, &StillCallbackHelper::onComplete);
-            }
-            munmap(addr, plane.length);
-          }
-        }
-      }
-    }
-  }
-
-  // 3. Restore Viewfinder stream and restart continuous preview
-  if (configureDualOrSingleStream()) {
-    m_camera->requestCompleted.connect(this, &CameraStream::requestCompleted);
-    camera_stream_start(this);
-  } else {
-    APP_LOG_ERROR("[エラー] プレビューストリームへの復帰に失敗しました。");
-  }
-
-  return captured;
+  // 3. Generate, configure, and capture a single high-resolution Still frame
+  return captureSingleStillFrame(outStill);
 }
 
-bool CameraStream::captureStillWithFallback(uint8_t *&outData, size_t &outSize,
-                                            int &outWidth, int &outHeight,
-                                            int &outStride,
-                                            bool &outMemoryOrderIsBGR) {
-  if (captureStillByModeSwitch(outData, outSize, outWidth, outHeight, outStride,
-                               outMemoryOrderIsBGR)) {
+bool CameraStream::captureStillWithFallback(CameraCapturedStill &outStill) {
+  if (captureStillByModeSwitch(outStill)) {
     return true;
   }
 
@@ -1168,24 +1365,12 @@ bool CameraStream::captureStillWithFallback(uint8_t *&outData, size_t &outSize,
                "プレビューフレームへフォールバックします。");
   std::lock_guard<std::mutex> lock(m_frameMutex);
   if (m_latestFrame.empty()) {
-    outData = nullptr;
-    outSize = 0;
+    outStill = CameraCapturedStill{};
     return false;
   }
-  uint8_t *heapCopy = static_cast<uint8_t *>(std::malloc(m_latestFrame.size()));
-  if (!heapCopy) {
-    outData = nullptr;
-    outSize = 0;
-    return false;
-  }
-  std::memcpy(heapCopy, m_latestFrame.data(), m_latestFrame.size());
-  outData = heapCopy;
-  outSize = m_latestFrame.size();
-  outWidth = m_width;
-  outHeight = m_height;
-  outStride = m_stride;
-  outMemoryOrderIsBGR = m_memoryOrderIsBGR;
-  return true;
+  return createCapturedStill(m_latestFrame.data(), m_latestFrame.size(),
+                             m_width, m_height, m_stride, m_memoryOrderIsBGR,
+                             outStill);
 }
 
 // -------------------------------------------------------------
@@ -1591,28 +1776,14 @@ bool camera_stream_request_still(CameraStream *cam) {
 
   // Path B: Single-stream mode-switch capture (encoding still happens in
   // background save queue)
-  uint8_t *stillData = nullptr;
-  size_t stillSize = 0;
-  int width = 0;
-  int height = 0;
-  int stride = 0;
-  bool isBGR = false;
-  if (!cam->captureStillWithFallback(stillData, stillSize, width, height,
-                                     stride, isBGR)) {
+  CameraCapturedStill item{};
+  if (!cam->captureStillWithFallback(item)) {
     cam->m_asyncStillInFlight = false;
     return false;
   }
 
   {
     std::lock_guard<std::mutex> lock(cam->m_stillMutex);
-    CameraCapturedStill item{};
-    item.data = stillData;
-    item.size = stillSize;
-    item.width = width;
-    item.height = height;
-    item.stride = stride;
-    item.is_bgr = isBGR;
-    camera_stream_get_exposure_status(cam, &item.exp_status);
     cam->m_completedStills.push_back(item);
   }
   return true;
@@ -1638,21 +1809,7 @@ bool camera_stream_poll_captured_still(CameraStream *cam,
     if (!cam->m_completedStills.empty()) {
       *out_still = cam->m_completedStills.front();
       cam->m_completedStills.pop_front();
-      bool anyInUse = false;
-      for (bool u : cam->m_stillBufferInUse) {
-        if (u) {
-          anyInUse = true;
-          break;
-        }
-      }
-      if (cam->m_completedStills.empty() && !anyInUse &&
-          !cam->m_stillCapturePending.load() &&
-          !cam->m_burstModeActive.load()) {
-        cam->m_asyncStillInFlight = false;
-        if (cam->m_afSupported) {
-          cam->m_afContinuousPending = true;
-        }
-      }
+      cam->finishStillInFlightIfIdleLocked(false);
       return true;
     }
     if (cam->m_asyncStillInFlight.load() && !cam->m_burstModeActive.load()) {
@@ -1680,26 +1837,13 @@ bool camera_stream_poll_captured_still(CameraStream *cam,
   APP_LOG_WARN("[警告] 非同期マルチストリーム取得がタイムアウトしました。"
                "モード切替キャプチャへフォールバックします。");
 
-  uint8_t *heapBuf = nullptr;
-  size_t bufSize = 0;
-  int width = 0;
-  int height = 0;
-  int stride = 0;
-  bool isBGR = false;
-  if (!cam->captureStillWithFallback(heapBuf, bufSize, width, height, stride,
-                                     isBGR)) {
+  CameraCapturedStill fallbackStill{};
+  if (!cam->captureStillWithFallback(fallbackStill)) {
     cam->m_asyncStillInFlight = false;
     return false;
   }
 
-  out_still->data = heapBuf;
-  out_still->size = bufSize;
-  out_still->width = width;
-  out_still->height = height;
-  out_still->stride = stride;
-  out_still->is_bgr = isBGR;
-  camera_stream_get_exposure_status(cam, &out_still->exp_status);
-
+  *out_still = fallbackStill;
   cam->m_asyncStillInFlight = false;
   if (cam->m_afSupported) {
     cam->m_afContinuousPending = true;
@@ -1729,21 +1873,7 @@ void camera_stream_set_burst_mode(CameraStream *cam, bool active) {
     }
   } else {
     if (cam->m_burstModeActive.exchange(false)) {
-      bool anyInUse = false;
-      for (bool u : cam->m_stillBufferInUse) {
-        if (u) {
-          anyInUse = true;
-          break;
-        }
-      }
-      if (cam->m_completedStills.empty() && !anyInUse &&
-          !cam->m_stillCapturePending.load() &&
-          !cam->m_burstSinglePending.load()) {
-        cam->m_asyncStillInFlight = false;
-        if (cam->m_afSupported) {
-          cam->m_afContinuousPending = true;
-        }
-      }
+      cam->finishStillInFlightIfIdleLocked(true);
     }
   }
 }
