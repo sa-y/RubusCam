@@ -1656,75 +1656,135 @@ bool live_ui_is_quit_requested(const LiveUiController *ui) {
 static void render_bottom_status_bar(SDL_Renderer *renderer,
                                      LiveUiController *ui,
                                      const CameraExposureStatus *status,
-                                     int win_h, int right_col_x, int bar_h) {
-  int bar_x = 12;
-  int bar_y = win_h - bar_h - 10;
-  int max_w = right_col_x - bar_x - 8;
-  if (max_w < 80 || bar_y < 56) {
+                                     int win_w, int win_h, int right_col_x) {
+  int start_x = 14;
+  int max_x = right_col_x - 10;
+  if (max_x - start_x < 80 || win_h < 104) {
     ui->bottom_status_rect = (SDL_Rect){0, 0, 0, 0};
     return;
   }
 
-  static const LiveHudButtonId kStatusIds[4] = {
-      LIVE_HUD_BTN_SS, LIVE_HUD_BTN_ISO, LIVE_HUD_BTN_EV, LIVE_HUD_BTN_WB};
-
   char labels[4][48];
-  bool accents[4];
+  bool accents[4] = {false, false, false, false};
+
+  if (status->shutter_us_setting > 0) {
+    char m_ss[24];
+    ui_format_shutter_speed(status->shutter_us_setting, m_ss, sizeof(m_ss));
+    snprintf(labels[0], sizeof(labels[0]), "%s [M]", m_ss);
+    accents[0] = true;
+  } else {
+    ui_format_shutter_speed(status->actual_exposure_us, labels[0],
+                            sizeof(labels[0]));
+  }
+
+  if (status->iso_setting > 0) {
+    snprintf(labels[1], sizeof(labels[1]), "ISO %d [M]", status->iso_setting);
+    accents[1] = true;
+  } else {
+    int actual_iso = (int)(status->actual_analogue_gain * 100.0f + 0.5f);
+    if (actual_iso < 100) {
+      actual_iso = 100;
+    }
+    actual_iso = ((actual_iso + 5) / 10) * 10;
+    snprintf(labels[1], sizeof(labels[1]), "ISO %d", actual_iso);
+  }
+
+  snprintf(labels[2], sizeof(labels[2]), "EV %+.1f", status->ev_compensation);
+  accents[2] = (ui->ev_step_index != 0);
+
+  int actual_k = (status->actual_colour_temp_k > 0)
+                     ? ((status->actual_colour_temp_k + 50) / 100) * 100
+                     : 5500;
+  if (ui->awb_locked) {
+    snprintf(labels[3], sizeof(labels[3]), "AWB LOCK %dK", actual_k);
+    accents[3] = true;
+  } else if (WB_PRESETS[ui->wb_preset_index].mode == CAMERA_WB_MODE_KELVIN) {
+    snprintf(labels[3], sizeof(labels[3]), "%dK [M]", ui->wb_kelvin_value);
+    accents[3] = true;
+  } else if (WB_PRESETS[ui->wb_preset_index].mode == CAMERA_WB_MODE_AUTO) {
+    snprintf(labels[3], sizeof(labels[3]), "AWB %dK", actual_k);
+  } else {
+    snprintf(labels[3], sizeof(labels[3]), "WB %s",
+             WB_PRESETS[ui->wb_preset_index].ui_label);
+    accents[3] = true;
+  }
+
   int widths[4];
   int heights[4];
   int total_text_w = 0;
-
+  int max_h = 0;
   for (int i = 0; i < 4; ++i) {
-    const LiveHudButtonSpec *spec = &HUD_BUTTON_SPECS[kStatusIds[i]];
-    spec->format_label(ui, status, labels[i], sizeof(labels[i]));
-    accents[i] = spec->is_accent ? spec->is_accent(ui, status) : false;
     if (!text_renderer_measure_text(labels[i], &widths[i], &heights[i])) {
       widths[i] = (int)strlen(labels[i]) * 9;
       heights[i] = 16;
     }
     total_text_w += widths[i];
+    if (heights[i] > max_h) {
+      max_h = heights[i];
+    }
   }
 
-  int pad_x = 14;
-  int sep_gap = 22;
-  int bar_w = pad_x * 2 + total_text_w + sep_gap * 3;
-  if (bar_w > max_w) {
-    pad_x = 10;
-    sep_gap = 12;
-    bar_w = pad_x * 2 + total_text_w + sep_gap * 3;
-  }
-  if (bar_w > max_w) {
-    bar_w = max_w;
+  /* Subtle bottom-edge gradient (no box/border) behind OSD & Play button */
+  const int grad_h = 48;
+  const int steps = 12;
+  int grad_top = win_h - grad_h;
+  SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+  for (int s = 0; s < steps; ++s) {
+    int y0 = grad_top + (grad_h * s) / steps;
+    int y1 = grad_top + (grad_h * (s + 1)) / steps;
+    if (y1 <= y0) {
+      continue;
+    }
+    Uint8 alpha = (Uint8)((145 * (s + 1) * (s + 1)) / (steps * steps));
+    SDL_SetRenderDrawColor(renderer, 0, 0, 0, alpha);
+    SDL_Rect strip = {0, y0, win_w, y1 - y0};
+    SDL_RenderFillRect(renderer, &strip);
   }
 
-  SDL_Rect bar = {bar_x, bar_y, bar_w, bar_h};
-  ui->bottom_status_rect = bar;
-  text_renderer_draw_panel(renderer, &bar, (SDL_Color){12, 16, 24, 205},
-                           (SDL_Color){90, 115, 145, 170});
+  int gap = 22;
+  if (start_x + total_text_w + gap * 3 > max_x) {
+    gap = 12;
+  }
 
-  SDL_Color col_normal = {235, 242, 250, 255};
+  int base_y = win_h - max_h - 12;
+  SDL_Color col_normal = {240, 245, 252, 245};
   SDL_Color col_accent = {255, 215, 95, 255};
-  int cur_x = bar.x + pad_x;
-  int max_x = bar.x + bar.w - pad_x;
+  SDL_Color col_shadow = {0, 0, 0, 215};
+
+  int cur_x = start_x;
+  int drawn_end_x = start_x;
 
   for (int i = 0; i < 4; ++i) {
-    if (cur_x + widths[i] > max_x + 4) {
+    if (cur_x + widths[i] > max_x) {
       break;
     }
-    int ty = bar.y + (bar.h - heights[i]) / 2;
+    int ty = base_y + (max_h - heights[i]) / 2;
+    text_renderer_draw_text(renderer, labels[i], cur_x + 1, ty + 1, col_shadow,
+                            NULL, NULL);
     text_renderer_draw_text(renderer, labels[i], cur_x, ty,
                             accents[i] ? col_accent : col_normal, NULL, NULL);
     cur_x += widths[i];
-    if (i < 3) {
-      int sep_x = cur_x + sep_gap / 2;
-      if (sep_x < max_x) {
-        SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-        SDL_SetRenderDrawColor(renderer, 110, 130, 155, 140);
-        SDL_RenderDrawLine(renderer, sep_x, bar.y + 8, sep_x,
-                           bar.y + bar.h - 9);
-      }
-      cur_x += sep_gap;
+    drawn_end_x = cur_x;
+
+    if (i < 3 && cur_x + gap + widths[i + 1] <= max_x) {
+      int dot_x = cur_x + gap / 2 - 1;
+      int dot_y = base_y + max_h / 2 - 1;
+      SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+      SDL_SetRenderDrawColor(renderer, 0, 0, 0, 170);
+      SDL_Rect dot_shadow = {dot_x + 1, dot_y + 1, 2, 2};
+      SDL_RenderFillRect(renderer, &dot_shadow);
+      SDL_SetRenderDrawColor(renderer, 190, 205, 225, 165);
+      SDL_Rect dot = {dot_x, dot_y, 2, 2};
+      SDL_RenderFillRect(renderer, &dot);
+      cur_x += gap;
     }
+  }
+
+  if (drawn_end_x > start_x) {
+    ui->bottom_status_rect = (SDL_Rect){
+        start_x - 6, base_y - 6, (drawn_end_x - start_x) + 12, max_h + 12};
+  } else {
+    ui->bottom_status_rect = (SDL_Rect){0, 0, 0, 0};
   }
 }
 
@@ -1854,13 +1914,19 @@ void live_ui_render(LiveUiController *ui, SDL_Renderer *renderer,
     ui->top_btn_af = (SDL_Rect){0, 0, 0, 0};
   }
 
+  if (!ui->settings_visible) {
+    render_bottom_status_bar(renderer, ui, status, win_w, win_h, right_col_x);
+  } else {
+    ui->bottom_status_rect = (SDL_Rect){0, 0, 0, 0};
+  }
+
   text_renderer_draw_button(
       renderer, "Play [P]", right_col_x, win_h - th - 10, right_col_w, th,
       UI_BTN_STYLE_ACTIVE, live_btn_hovered(ui, &ui->top_btn_play),
       live_btn_pressed(ui, &ui->top_btn_play), &ui->top_btn_play);
 
   /* 4. Left-edge vertical shooting parameter column (shown only when
-   * settings_visible is true) or compact bottom exposure status bar */
+   * settings_visible is true) */
   if (!ui->settings_visible) {
     for (int i = 0; i < LIVE_HUD_BTN_COUNT; ++i) {
       ui->hud_btn_rects[i] = (SDL_Rect){0, 0, 0, 0};
@@ -1868,12 +1934,9 @@ void live_ui_render(LiveUiController *ui, SDL_Renderer *renderer,
     if (ui->active_popup != LIVE_POPUP_DRIVE) {
       ui->active_popup = LIVE_POPUP_NONE;
     }
-    render_bottom_status_bar(renderer, ui, status, win_h, right_col_x, th);
     render_live_popup(renderer, ui, win_w, win_h);
     return;
   }
-
-  ui->bottom_status_rect = (SDL_Rect){0, 0, 0, 0};
 
   int bx = 12;
   int by = 56;
