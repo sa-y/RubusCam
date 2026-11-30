@@ -531,25 +531,6 @@ static void hud_step_aspect(LiveUiController *ui, CameraStream *camera,
   live_ui_set_aspect_index(ui, ui->aspect_mask_index + dir);
 }
 
-static void hud_fmt_drive(const LiveUiController *ui,
-                          const CameraExposureStatus *status, char *buf,
-                          size_t buf_size) {
-  (void)status;
-  snprintf(buf, buf_size, "Drive:%s",
-           drive_controller_get_hud_label(&ui->drive));
-}
-
-static bool hud_accent_drive(const LiveUiController *ui,
-                             const CameraExposureStatus *status) {
-  (void)status;
-  return ui->drive.mode_index != 0;
-}
-
-static void hud_step_drive(LiveUiController *ui, CameraStream *camera,
-                           int dir) {
-  live_ui_set_drive_index(ui, camera, ui->drive.mode_index + dir);
-}
-
 static const LiveHudButtonSpec HUD_BUTTON_SPECS[LIVE_HUD_BTN_COUNT] = {
     {LIVE_HUD_BTN_SS, LIVE_POPUP_SS, hud_fmt_ss, hud_accent_ss, NULL,
      hud_step_ss},
@@ -571,8 +552,6 @@ static const LiveHudButtonSpec HUD_BUTTON_SPECS[LIVE_HUD_BTN_COUNT] = {
      hud_step_grid},
     {LIVE_HUD_BTN_ASPECT, LIVE_POPUP_ASPECT, hud_fmt_aspect, hud_accent_aspect,
      NULL, hud_step_aspect},
-    {LIVE_HUD_BTN_DRIVE, LIVE_POPUP_DRIVE, hud_fmt_drive, hud_accent_drive, NULL,
-     hud_step_drive},
 };
 
 /* --------------------------------------------------------------------------
@@ -977,7 +956,7 @@ typedef struct PresetPopupDesc {
 typedef struct LivePopupSpec {
   LivePopupType type;
   const char *title;
-  LiveHudButtonId anchor_hud_id;
+  int anchor_hud_id;
   const PresetPopupDesc *preset_desc;
   void (*build_custom)(LiveUiController *ui, PopupItemList *list);
   bool (*click_custom)(LiveUiController *ui, CameraStream *camera, int sx,
@@ -1336,7 +1315,7 @@ static const LivePopupSpec POPUP_SPECS[] = {
      &POPUP_DESC_GRID, NULL, NULL},
     {LIVE_POPUP_ASPECT, "Aspect Ratio (Mask & Crop) [A]", LIVE_HUD_BTN_ASPECT,
      &POPUP_DESC_ASPECT, NULL, NULL},
-    {LIVE_POPUP_DRIVE, "Drive Mode [D]", LIVE_HUD_BTN_DRIVE, NULL,
+    {LIVE_POPUP_DRIVE, "Drive Mode [D]", -1, NULL,
      popup_build_drive, popup_click_drive},
 };
 static const int POPUP_SPEC_COUNT =
@@ -1554,17 +1533,22 @@ static void handle_live_wheel_or_step(LiveUiController *ui,
   if (dir == 0) {
     return;
   }
+  if (ui_rect_contains(&ui->top_btn_drive, px, py)) {
+    live_ui_set_drive_index(ui, camera, ui->drive.mode_index + dir);
+    return;
+  }
   for (int i = 0; i < LIVE_HUD_BTN_COUNT; ++i) {
     const LiveHudButtonSpec *spec = &HUD_BUTTON_SPECS[i];
-    bool hit_hud = ui_rect_contains(&ui->hud_btn_rects[i], px, py);
-    bool hit_top_drive = (spec->id == LIVE_HUD_BTN_DRIVE) &&
-                         ui_rect_contains(&ui->top_btn_drive, px, py);
-    if (hit_hud || hit_top_drive) {
+    if (ui_rect_contains(&ui->hud_btn_rects[i], px, py)) {
       if (spec->on_step) {
         spec->on_step(ui, camera, dir);
       }
       return;
     }
+  }
+  if (ui->active_popup == LIVE_POPUP_DRIVE) {
+    live_ui_set_drive_index(ui, camera, ui->drive.mode_index + dir);
+    return;
   }
   for (int i = 0; i < LIVE_HUD_BTN_COUNT; ++i) {
     const LiveHudButtonSpec *spec = &HUD_BUTTON_SPECS[i];

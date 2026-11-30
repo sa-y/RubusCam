@@ -54,7 +54,6 @@ typedef enum LiveHudButtonId {
   LIVE_HUD_BTN_QUAL,
   LIVE_HUD_BTN_GRID,
   LIVE_HUD_BTN_ASPECT,
-  LIVE_HUD_BTN_DRIVE,
   LIVE_HUD_BTN_COUNT
 } LiveHudButtonId;
 
