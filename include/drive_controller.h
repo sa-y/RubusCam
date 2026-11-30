@@ -125,10 +125,6 @@ void drive_controller_request_shutter(DriveController *dc, CameraStream *camera,
                                       AsyncSaveQueue *save_queue,
                                       AudioBeep *audio, int *io_ev_step_index);
 
-void drive_controller_start_burst(DriveController *dc, CameraStream *camera,
-                                  AsyncSaveQueue *save_queue);
-void drive_controller_stop_burst(DriveController *dc, CameraStream *camera);
-
 bool drive_controller_handle_burst_key_down(DriveController *dc,
                                             CameraStream *camera,
                                             AsyncSaveQueue *save_queue);

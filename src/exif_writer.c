@@ -8,6 +8,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "app_common.h"
+
 /* TIFF Data Types are defined as EXIF_TIFF_TYPE_* in exif_writer.h */
 
 static void write_le16(uint8_t *p, uint16_t v) {
@@ -297,11 +299,11 @@ static bool put_ifd_srational(uint8_t *tiff_base, size_t tiff_cap,
   return true;
 }
 
-size_t exif_build_app1_segment_with_thumbnail(const ExifMetadata *meta,
-                                              const uint8_t *thumb_jpeg,
-                                              size_t thumb_size,
-                                              uint8_t *out_buf,
-                                              size_t out_buf_capacity) {
+static size_t exif_build_app1_segment_with_thumbnail(const ExifMetadata *meta,
+                                                     const uint8_t *thumb_jpeg,
+                                                     size_t thumb_size,
+                                                     uint8_t *out_buf,
+                                                     size_t out_buf_capacity) {
   if (!meta || !out_buf || out_buf_capacity < 512) {
     return 0;
   }
@@ -530,12 +532,6 @@ size_t exif_build_app1_segment_with_thumbnail(const ExifMetadata *meta,
   return 2 + app1_payload_len;
 }
 
-size_t exif_build_app1_segment(const ExifMetadata *meta, uint8_t *out_buf,
-                               size_t out_buf_capacity) {
-  return exif_build_app1_segment_with_thumbnail(meta, NULL, 0, out_buf,
-                                                out_buf_capacity);
-}
-
 bool exif_write_jpeg_with_app1_and_thumbnail(
     const char *filepath, const uint8_t *jpeg_data, size_t jpeg_size,
     const ExifMetadata *meta, const uint8_t *thumb_jpeg, size_t thumb_size) {
@@ -555,7 +551,7 @@ bool exif_write_jpeg_with_app1_and_thumbnail(
         meta, thumb_jpeg, thumb_size, app1_buf, EXIF_MAX_APP1_BYTES);
   }
 
-  char tmp_path[540];
+  char tmp_path[RUBUS_TMP_PATH_MAX];
   int written = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", filepath);
   if (written < 0 || (size_t)written >= sizeof(tmp_path)) {
     free(app1_buf);
@@ -652,54 +648,4 @@ bool exif_write_jpeg_with_app1_and_thumbnail(
   }
 
   return true;
-}
-
-bool exif_write_jpeg_with_app1(const char *filepath, const uint8_t *jpeg_data,
-                               size_t jpeg_size, const ExifMetadata *meta) {
-  return exif_write_jpeg_with_app1_and_thumbnail(filepath, jpeg_data, jpeg_size,
-                                                 meta, NULL, 0);
-}
-
-bool exif_inject_into_jpeg_file(const char *filepath,
-                                const ExifMetadata *meta) {
-  if (!filepath || !meta) {
-    return false;
-  }
-
-  FILE *in_fp = fopen(filepath, "rb");
-  if (!in_fp) {
-    return false;
-  }
-
-  if (fseek(in_fp, 0, SEEK_END) != 0) {
-    fclose(in_fp);
-    return false;
-  }
-  long file_len = ftell(in_fp);
-  if (file_len < 4) {
-    fclose(in_fp);
-    return false;
-  }
-  if (fseek(in_fp, 0, SEEK_SET) != 0) {
-    fclose(in_fp);
-    return false;
-  }
-
-  uint8_t *jpeg_buf = (uint8_t *)malloc((size_t)file_len);
-  if (!jpeg_buf) {
-    fclose(in_fp);
-    return false;
-  }
-
-  size_t nread = fread(jpeg_buf, 1, (size_t)file_len, in_fp);
-  fclose(in_fp);
-
-  if (nread != (size_t)file_len) {
-    free(jpeg_buf);
-    return false;
-  }
-
-  bool ok = exif_write_jpeg_with_app1(filepath, jpeg_buf, nread, meta);
-  free(jpeg_buf);
-  return ok;
 }

@@ -42,7 +42,7 @@ static bool ensure_directory_exists(const char *path) {
     return true;
   }
 
-  char tmp[512];
+  char tmp[RUBUS_PATH_MAX];
   size_t len = strlen(path);
   if (len >= sizeof(tmp)) {
     return false;
@@ -285,7 +285,7 @@ bool dcf_storage_next_filepath(DcfStorage *dcf, char *out_path,
     if (strcmp(today, dcf->current_date_str) != 0) {
       snprintf(dcf->current_date_str, sizeof(dcf->current_date_str), "%s",
                today);
-      char date_dir[512];
+      char date_dir[RUBUS_PATH_MAX];
       format_active_dir_path(dcf, date_dir, sizeof(date_dir));
       dcf->current_file_num =
           is_directory(date_dir)
@@ -317,7 +317,7 @@ bool dcf_storage_next_filepath(DcfStorage *dcf, char *out_path,
       }
     }
 
-    char dir_path[512];
+    char dir_path[RUBUS_PATH_MAX];
     format_active_dir_path(dcf, dir_path, sizeof(dir_path));
 
     if (!ensure_directory_exists(dir_path)) {
@@ -326,7 +326,7 @@ bool dcf_storage_next_filepath(DcfStorage *dcf, char *out_path,
       return false;
     }
 
-    char candidate[512];
+    char candidate[RUBUS_PATH_MAX];
     int written = snprintf(candidate, sizeof(candidate), "%s/%s%04d.JPG",
                            dir_path, dcf->file_prefix, next_file);
     if (written < 0 || (size_t)written >= sizeof(candidate) ||
@@ -368,7 +368,7 @@ void dcf_storage_resync(DcfStorage *dcf) {
     dcf->current_dir_num = scan_max_dir_number(dcf->base_path, dcf->dir_suffix);
   }
 
-  char active_dir[512];
+  char active_dir[RUBUS_PATH_MAX];
   format_active_dir_path(dcf, active_dir, sizeof(active_dir));
   if (is_directory(active_dir)) {
     dcf->current_file_num = scan_max_file_number(active_dir, dcf->file_prefix);
@@ -461,7 +461,7 @@ bool dcf_storage_scan_media(const DcfStorage *dcf, DcfMediaList *out_list) {
       continue;
     }
 
-    char subdir_path[512];
+    char subdir_path[RUBUS_PATH_MAX];
     int sub_written = snprintf(subdir_path, sizeof(subdir_path), "%s/%s",
                                base_path, sub_entry->d_name);
     if (sub_written < 0 || (size_t)sub_written >= sizeof(subdir_path)) {
@@ -486,7 +486,7 @@ bool dcf_storage_scan_media(const DcfStorage *dcf, DcfMediaList *out_list) {
         continue;
       }
 
-      char full_path[512];
+      char full_path[RUBUS_PATH_MAX];
       int fp_written = snprintf(full_path, sizeof(full_path), "%s/%s",
                                 subdir_path, file_entry->d_name);
       if (fp_written < 0 || (size_t)fp_written >= sizeof(full_path)) {

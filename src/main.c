@@ -10,6 +10,7 @@
 #include <SDL2/SDL_image.h>
 #include <SDL2/SDL_ttf.h>
 
+#include "app_common.h"
 #include "app_log.h"
 #include "async_save_queue.h"
 #include "camera_stream.h"
@@ -482,7 +483,7 @@ static void app_handle_captured_stills(AppContext *app) {
         &app->live_ui, app->camera, &captured_still);
     live_ui_apply_aspect_crop(&app->live_ui, &captured_still);
 
-    char filepath[512];
+    char filepath[RUBUS_PATH_MAX];
     if (!dcf_storage_next_filepath(&app->dcf_storage, filepath,
                                    sizeof(filepath))) {
       free(captured_still.data);

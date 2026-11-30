@@ -135,48 +135,16 @@ void exif_metadata_init(ExifMetadata *meta, const char *camera_model, int width,
                         int height, const CameraExposureStatus *exp_status);
 
 /*
- * Build a complete JPEG APP1 (0xFFE1) Exif 2.3 segment in out_buf.
- * Returns the number of bytes written to out_buf, or 0 on error.
- */
-size_t exif_build_app1_segment(const ExifMetadata *meta, uint8_t *out_buf,
-                               size_t out_buf_capacity);
-
-/*
- * Build a complete JPEG APP1 (0xFFE1) Exif 2.3 segment in out_buf, optionally
- * embedding a compressed JPEG thumbnail in IFD1 when thumb_jpeg is non-NULL
- * and fits within the APP1 segment.
- * Returns the number of bytes written to out_buf, or 0 on error.
- */
-size_t exif_build_app1_segment_with_thumbnail(const ExifMetadata *meta,
-                                              const uint8_t *thumb_jpeg,
-                                              size_t thumb_size,
-                                              uint8_t *out_buf,
-                                              size_t out_buf_capacity);
-
-/*
  * Write a JPEG buffer (already encoded in memory starting with 0xFFD8) to
- * filepath while injecting the Exif APP1 segment immediately after the SOI
- * marker (replacing any pre-existing Exif APP1 segments). Writes via a
- * temporary file and renames atomically.
+ * filepath while injecting an Exif APP1 segment immediately after the SOI
+ * marker (replacing any pre-existing Exif APP1 segments), optionally embedding
+ * a compressed JPEG thumbnail into IFD1 when thumb_jpeg is non-NULL.
+ * Writes via a temporary file and renames atomically.
  * Returns true on success, false on failure.
- */
-bool exif_write_jpeg_with_app1(const char *filepath, const uint8_t *jpeg_data,
-                               size_t jpeg_size, const ExifMetadata *meta);
-
-/*
- * Same as exif_write_jpeg_with_app1, but also embeds an optional compressed
- * JPEG thumbnail into IFD1 of the Exif APP1 segment.
  */
 bool exif_write_jpeg_with_app1_and_thumbnail(
     const char *filepath, const uint8_t *jpeg_data, size_t jpeg_size,
     const ExifMetadata *meta, const uint8_t *thumb_jpeg, size_t thumb_size);
-
-/*
- * Inject (or replace) an Exif APP1 segment into an existing JPEG file on disk
- * atomically.
- * Returns true on success, false on failure.
- */
-bool exif_inject_into_jpeg_file(const char *filepath, const ExifMetadata *meta);
 
 #ifdef __cplusplus
 }

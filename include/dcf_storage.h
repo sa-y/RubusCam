@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "app_common.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -76,8 +78,8 @@ void dcf_storage_resync(DcfStorage *dcf);
  */
 typedef struct {
   char
-      filepath[512]; /* Full relative path, e.g. "DCIM/100RUBUS/IMG_0001.JPG" */
-  char display_name[512]; /* Short display name, e.g. "100RUBUS/IMG_0001.JPG" */
+      filepath[RUBUS_PATH_MAX]; /* Full relative path, e.g. "DCIM/100RUBUS/IMG_0001.JPG" */
+  char display_name[RUBUS_PATH_MAX]; /* Short display name, e.g. "100RUBUS/IMG_0001.JPG" */
   char filename[256];     /* Base file name, e.g. "IMG_0001.JPG" */
   uint64_t file_size;     /* File size in bytes */
   int64_t mtime_sec;      /* Last modification time (epoch seconds) */

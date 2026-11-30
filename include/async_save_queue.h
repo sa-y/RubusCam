@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "app_common.h"
 #include "dcf_storage.h"
 #include "exif_writer.h"
 
@@ -25,7 +26,7 @@ typedef struct AsyncSaveJob {
   bool valid;
   bool cancelled;
   bool protect_after_save;
-  char filepath[512];
+  char filepath[RUBUS_PATH_MAX];
   uint8_t *raw_data; /* Heap-allocated RGB24/BGR24 buffer owned by the job */
   size_t data_size;
   int width;
@@ -48,7 +49,7 @@ typedef struct AsyncSaveQueue {
   bool initialized;
   bool stop_requested;
   bool worker_busy;
-  char active_filepath[512];
+  char active_filepath[RUBUS_PATH_MAX];
   bool active_cancelled;
   bool active_protect;
 

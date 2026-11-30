@@ -240,8 +240,9 @@ bool drive_controller_cancel(DriveController *dc, CameraStream *camera,
   return cancelled;
 }
 
-void drive_controller_start_burst(DriveController *dc, CameraStream *camera,
-                                  AsyncSaveQueue *save_queue) {
+static void drive_controller_start_burst(DriveController *dc,
+                                         CameraStream *camera,
+                                         AsyncSaveQueue *save_queue) {
   if (!dc || !camera || dc->burst_active) {
     return;
   }
@@ -256,7 +257,8 @@ void drive_controller_start_burst(DriveController *dc, CameraStream *camera,
   APP_LOG_INFO("[-] 連写モード開始 (シャッター長押し中)...");
 }
 
-void drive_controller_stop_burst(DriveController *dc, CameraStream *camera) {
+static void drive_controller_stop_burst(DriveController *dc,
+                                        CameraStream *camera) {
   if (!dc || !dc->burst_active) {
     return;
   }

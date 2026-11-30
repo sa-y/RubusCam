@@ -288,7 +288,7 @@ SDL2 / SDL2_ttf への移行およびフォントテクスチャキャッシュ�
   - `val_offset + count <= tiff_len` 等の加算オーバーフローを防ぐため、`val_offset <= tiff_len && count <= tiff_len - val_offset` 形式の境界チェックへ修正する (`src/playback_manager.c`)。
 - [ ] **バーストモード時の撮影枚数カウント条件の整理** `[優先度: 低]`
   - `LIVE_DRIVE_BURST` 設定中の単押し撮影（`ui->burst_active == false`）で `ui->burst_shot_count` が前回バースト値から累積する問題を修正する (`src/live_ui.c`)。
-- [ ] **共通パス長定数および未使用公開 API の整理** `[優先度: 低]`
+- [x] **共通パス長定数および未使用公開 API の整理** `[優先度: 低]` *(対応完了)*
   - 各ヘッダ・ソースに散在する固定パス長 `512`（および `exif_writer.c` の `540`）を共通定数（例: `RUBUS_PATH_MAX`）へ統一し、未使用の公開 API（`exif_inject_into_jpeg_file()` 等）の要否を整理する (`include/async_save_queue.h`, `include/dcf_storage.h`, `include/playback_manager.h`, `src/exif_writer.c`)。
 - [ ] **ビルド設定の二重管理と定義差異の解消** `[優先度: 低]`
   - `CMakeLists.txt`（C/C++ 両方に `_POSIX_C_SOURCE=200809L` 定義）と `Makefile`（`CFLAGS` のみ定義）の二重管理・オプション差異を解消する (`CMakeLists.txt`, `Makefile`)。

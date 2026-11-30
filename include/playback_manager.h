@@ -6,6 +6,7 @@
 
 #include <SDL2/SDL.h>
 
+#include "app_common.h"
 #include "async_save_queue.h"
 #include "camera_stream.h"
 #include "dcf_storage.h"
@@ -55,7 +56,7 @@ typedef enum {
  * not embedded in the JPEG file).
  */
 typedef struct {
-  char filepath[512];
+  char filepath[RUBUS_PATH_MAX];
   int width;
   int height;
   CameraExposureStatus exp_status;
@@ -73,7 +74,7 @@ typedef struct {
   /* Quick Review state */
   uint32_t quick_review_start_ms;
   uint32_t quick_review_duration_ms;
-  char quick_review_filepath[512];
+  char quick_review_filepath[RUBUS_PATH_MAX];
   bool quick_review_protected;
 
   /* Media list & current selection */
