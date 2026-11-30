@@ -256,7 +256,7 @@ SDL2 / SDL2_ttf への移行およびフォントテクスチャキャッシュ�
 - [x] **`src/live_ui.c`（約2,550行）の分割およびテーブル駆動化** `[優先度: 高]` *(対応完了)*
   - 撮影パラメータ管理、ドライブモード状態機械（タイマー/連写/インターバル/AEB）、SDL2 音声ビープ合成、アスペクトクロップ画像処理、UI 描画・ポップアップ・入力処理が 1 ファイル・1 構造体に集中している。
   - `audio_beep.c`（音声合成）、`drive_controller.c`（ドライブモード状態機械）、`image_utils.c`（クロップ・縮小など）、`live_ui.c`（画面描画・入力）へ分割し、左カラム 11 個の HUD ボタンとポップアップをテーブル駆動に整理する (`src/live_ui.c`, `include/live_ui.h`)。
-- [ ] **`src/playback_manager.c`（約2,450行）の分割** `[優先度: 高]`
+- [x] **`src/playback_manager.c`（約2,450行）の分割** `[優先度: 高]` *(対応完了)*
   - JPEG マーカ走査 & Exif パーサ / IFD1 サムネイル抽出、安全な GPU テクスチャ縮小生成、5 画面分（クイックレビュー・単写ズーム/PiP・グリッド・削除モーダル・トースト）の描画・入力が混在している。
   - Exif 読み取りとサムネイル抽出を `exif_reader.c`（または共通の `exif` モジュール）へ分離し、各ビューの描画・入力処理を整理またはファイル分割する (`src/playback_manager.c`, `include/playback_manager.h`)。
 - [ ] **`src/camera_stream.cpp`（約1,775行）の構造整理** `[優先度: 高]`
@@ -284,7 +284,7 @@ SDL2 / SDL2_ttf への移行およびフォントテクスチャキャッシュ�
 
 ### 5.4 保守性・細部の改善
 
-- [ ] **Exif パーサの 32bit 環境における整数オーバーフロー対策** `[優先度: 低]`
+- [x] **Exif パーサの 32bit 環境における整数オーバーフロー対策** `[優先度: 低]` *(対応完了)*
   - `val_offset + count <= tiff_len` 等の加算オーバーフローを防ぐため、`val_offset <= tiff_len && count <= tiff_len - val_offset` 形式の境界チェックへ修正する (`src/playback_manager.c`)。
 - [ ] **バーストモード時の撮影枚数カウント条件の整理** `[優先度: 低]`
   - `LIVE_DRIVE_BURST` 設定中の単押し撮影（`ui->burst_active == false`）で `ui->burst_shot_count` が前回バースト値から累積する問題を修正する (`src/live_ui.c`)。

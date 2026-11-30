@@ -9,6 +9,7 @@
 #include "async_save_queue.h"
 #include "camera_stream.h"
 #include "dcf_storage.h"
+#include "exif_reader.h"
 #include "text_renderer.h"
 
 #ifdef __cplusplus
@@ -48,25 +49,6 @@ typedef enum {
   PLAY_VIEW_GRID_3X3 = 1, /* 3x3 thumbnail index view (9 photos per page) */
   PLAY_VIEW_GRID_4X4 = 2  /* 4x4 thumbnail index view (16 photos per page) */
 } PlayViewMode;
-
-/*
- * Parsed Exif / image metadata for the currently displayed photo.
- */
-typedef struct {
-  int width;
-  int height;
-  bool has_exif;
-  char camera_model[64];
-  char datetime_str[32];
-  int32_t exposure_us;
-  int iso_value;
-  float ev_bias;
-  float f_number;
-  float focal_length_mm;
-  uint16_t metering_mode;
-  uint16_t light_source;
-  uint16_t wb_mode;
-} PhotoMetadata;
 
 /*
  * In-session record of capture exposure parameters (used when Exif APP1 is

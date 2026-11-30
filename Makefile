@@ -18,6 +18,9 @@ C_SRCS = src/main.c \
          src/drive_controller.c \
          src/live_ui.c \
          src/playback_manager.c \
+         src/playback_render.c \
+         src/playback_input.c \
+         src/exif_reader.c \
          src/exif_writer.c \
          src/async_save_queue.c
 
