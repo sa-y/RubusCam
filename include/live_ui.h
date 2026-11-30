@@ -135,6 +135,7 @@ typedef struct LiveUiController {
   SDL_Rect btn_shutter;
 
   SDL_Rect hud_btn_rects[LIVE_HUD_BTN_COUNT];
+  SDL_Rect bottom_status_rect;
 
   SDL_Rect viewport_rect;
   SDL_Rect active_frame_rect;

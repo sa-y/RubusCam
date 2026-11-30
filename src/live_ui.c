@@ -1468,8 +1468,13 @@ static void render_live_popup(SDL_Renderer *renderer, LiveUiController *ui,
 
   int panel_h = cur_y + btn_h + 12;
   int panel_y = anchor_y;
-  if (panel_y + panel_h > win_h - 10) {
-    panel_y = win_h - panel_h - 10;
+  int bottom_limit = win_h - 10;
+  if (ui->bottom_status_rect.h > 0 &&
+      ui->bottom_status_rect.y - 8 < bottom_limit) {
+    bottom_limit = ui->bottom_status_rect.y - 8;
+  }
+  if (panel_y + panel_h > bottom_limit) {
+    panel_y = bottom_limit - panel_h;
   }
   if (panel_y < 54) {
     panel_y = 54;
@@ -1648,6 +1653,81 @@ bool live_ui_is_quit_requested(const LiveUiController *ui) {
   return ui && ui->quit_requested;
 }
 
+static void render_bottom_status_bar(SDL_Renderer *renderer,
+                                     LiveUiController *ui,
+                                     const CameraExposureStatus *status,
+                                     int win_h, int right_col_x, int bar_h) {
+  int bar_x = 12;
+  int bar_y = win_h - bar_h - 10;
+  int max_w = right_col_x - bar_x - 8;
+  if (max_w < 80 || bar_y < 56) {
+    ui->bottom_status_rect = (SDL_Rect){0, 0, 0, 0};
+    return;
+  }
+
+  static const LiveHudButtonId kStatusIds[4] = {
+      LIVE_HUD_BTN_SS, LIVE_HUD_BTN_ISO, LIVE_HUD_BTN_EV, LIVE_HUD_BTN_WB};
+
+  char labels[4][48];
+  bool accents[4];
+  int widths[4];
+  int heights[4];
+  int total_text_w = 0;
+
+  for (int i = 0; i < 4; ++i) {
+    const LiveHudButtonSpec *spec = &HUD_BUTTON_SPECS[kStatusIds[i]];
+    spec->format_label(ui, status, labels[i], sizeof(labels[i]));
+    accents[i] = spec->is_accent ? spec->is_accent(ui, status) : false;
+    if (!text_renderer_measure_text(labels[i], &widths[i], &heights[i])) {
+      widths[i] = (int)strlen(labels[i]) * 9;
+      heights[i] = 16;
+    }
+    total_text_w += widths[i];
+  }
+
+  int pad_x = 14;
+  int sep_gap = 22;
+  int bar_w = pad_x * 2 + total_text_w + sep_gap * 3;
+  if (bar_w > max_w) {
+    pad_x = 10;
+    sep_gap = 12;
+    bar_w = pad_x * 2 + total_text_w + sep_gap * 3;
+  }
+  if (bar_w > max_w) {
+    bar_w = max_w;
+  }
+
+  SDL_Rect bar = {bar_x, bar_y, bar_w, bar_h};
+  ui->bottom_status_rect = bar;
+  text_renderer_draw_panel(renderer, &bar, (SDL_Color){12, 16, 24, 205},
+                           (SDL_Color){90, 115, 145, 170});
+
+  SDL_Color col_normal = {235, 242, 250, 255};
+  SDL_Color col_accent = {255, 215, 95, 255};
+  int cur_x = bar.x + pad_x;
+  int max_x = bar.x + bar.w - pad_x;
+
+  for (int i = 0; i < 4; ++i) {
+    if (cur_x + widths[i] > max_x + 4) {
+      break;
+    }
+    int ty = bar.y + (bar.h - heights[i]) / 2;
+    text_renderer_draw_text(renderer, labels[i], cur_x, ty,
+                            accents[i] ? col_accent : col_normal, NULL, NULL);
+    cur_x += widths[i];
+    if (i < 3) {
+      int sep_x = cur_x + sep_gap / 2;
+      if (sep_x < max_x) {
+        SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(renderer, 110, 130, 155, 140);
+        SDL_RenderDrawLine(renderer, sep_x, bar.y + 8, sep_x,
+                           bar.y + bar.h - 9);
+      }
+      cur_x += sep_gap;
+    }
+  }
+}
+
 void live_ui_render(LiveUiController *ui, SDL_Renderer *renderer,
                     CameraStream *camera, const CameraExposureStatus *status,
                     int pending_saves, int win_w, int win_h) {
@@ -1780,7 +1860,7 @@ void live_ui_render(LiveUiController *ui, SDL_Renderer *renderer,
       live_btn_pressed(ui, &ui->top_btn_play), &ui->top_btn_play);
 
   /* 4. Left-edge vertical shooting parameter column (shown only when
-   * settings_visible is true) */
+   * settings_visible is true) or compact bottom exposure status bar */
   if (!ui->settings_visible) {
     for (int i = 0; i < LIVE_HUD_BTN_COUNT; ++i) {
       ui->hud_btn_rects[i] = (SDL_Rect){0, 0, 0, 0};
@@ -1788,9 +1868,12 @@ void live_ui_render(LiveUiController *ui, SDL_Renderer *renderer,
     if (ui->active_popup != LIVE_POPUP_DRIVE) {
       ui->active_popup = LIVE_POPUP_NONE;
     }
+    render_bottom_status_bar(renderer, ui, status, win_h, right_col_x, th);
     render_live_popup(renderer, ui, win_w, win_h);
     return;
   }
+
+  ui->bottom_status_rect = (SDL_Rect){0, 0, 0, 0};
 
   int bx = 12;
   int by = 56;
@@ -2095,6 +2178,11 @@ void live_ui_handle_pointer_up(LiveUiController *ui, CameraStream *camera,
   /* 5. If popup was open and user tapped outside, close popup */
   if (ui->active_popup != LIVE_POPUP_NONE) {
     ui->active_popup = LIVE_POPUP_NONE;
+    return;
+  }
+
+  /* Ignore taps on the display-only bottom exposure status bar */
+  if (ui_rect_contains(&ui->bottom_status_rect, x, y)) {
     return;
   }
 
