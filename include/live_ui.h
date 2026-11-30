@@ -77,6 +77,15 @@ typedef enum LiveAspectMask {
 } LiveAspectMask;
 
 /*
+ * Confirmation dialog types for destructive Live View actions.
+ */
+typedef enum LiveConfirmDialogType {
+  LIVE_CONFIRM_NONE = 0,
+  LIVE_CONFIRM_QUIT = 1,
+  LIVE_CONFIRM_RESET = 2
+} LiveConfirmDialogType;
+
+/*
  * Live View UI, exposure/WB/metering/quality controls, and touch/mouse state.
  */
 typedef struct LiveUiController {
@@ -107,6 +116,16 @@ typedef struct LiveUiController {
   float af_box_norm_x;
   float af_box_norm_y;
   uint32_t af_box_start_ms;
+
+  /* Shutter blackout feedback state */
+  bool shutter_blackout_active;
+  uint32_t shutter_blackout_start_ms;
+
+  /* Confirmation modal dialog state */
+  LiveConfirmDialogType confirm_dialog;
+  SDL_Rect confirm_dlg_rect;
+  SDL_Rect confirm_btn_ok;
+  SDL_Rect confirm_btn_cancel;
 
   /* Active popup selector state */
   bool settings_visible;

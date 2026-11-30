@@ -285,10 +285,24 @@ static void live_ui_reset_all(LiveUiController *ui, CameraStream *camera) {
                JPEG_QUALITY_PRESETS[ui->quality_preset_index].name);
 }
 
+static void trigger_shutter_blackout(LiveUiController *ui) {
+  if (!ui) {
+    return;
+  }
+  ui->shutter_blackout_active = true;
+  ui->shutter_blackout_start_ms = SDL_GetTicks();
+}
+
 static void live_ui_request_shutter(LiveUiController *ui, CameraStream *camera,
                                     AsyncSaveQueue *save_queue) {
+  bool was_pending = camera_stream_is_still_pending(camera);
+  LiveDriveMode dmode = drive_controller_get_mode(&ui->drive);
   drive_controller_request_shutter(&ui->drive, camera, save_queue, &ui->audio,
                                    &ui->ev_step_index);
+  if (!was_pending && dmode == LIVE_DRIVE_SINGLE &&
+      camera_stream_is_still_pending(camera)) {
+    trigger_shutter_blackout(ui);
+  }
 }
 
 static void live_ui_trigger_af_at(LiveUiController *ui, CameraStream *camera,
@@ -648,6 +662,40 @@ static void render_composition_grid(SDL_Renderer *renderer,
     draw_guide_line(renderer, cx - 1, cy, cx + 1, cy, fg);
     draw_guide_line(renderer, cx, cy - 1, cx, cy + 1, fg);
   }
+}
+
+static void render_shutter_blackout(SDL_Renderer *renderer,
+                                    LiveUiController *ui) {
+  if (!renderer || !ui || !ui->shutter_blackout_active) {
+    return;
+  }
+
+  const uint32_t SHUTTER_BLACKOUT_DURATION_MS = 90U;
+  const uint32_t SHUTTER_BLACKOUT_HOLD_MS = 45U;
+  uint32_t elapsed = SDL_GetTicks() - ui->shutter_blackout_start_ms;
+  if (elapsed >= SHUTTER_BLACKOUT_DURATION_MS) {
+    ui->shutter_blackout_active = false;
+    return;
+  }
+
+  Uint8 alpha = 235;
+  if (elapsed > SHUTTER_BLACKOUT_HOLD_MS) {
+    uint32_t rem = SHUTTER_BLACKOUT_DURATION_MS - elapsed;
+    uint32_t fade_dur = SHUTTER_BLACKOUT_DURATION_MS - SHUTTER_BLACKOUT_HOLD_MS;
+    alpha = (Uint8)((235U * rem) / fade_dur);
+  }
+
+  const SDL_Rect *frame = (ui->active_frame_rect.w > 0 &&
+                           ui->active_frame_rect.h > 0)
+                              ? &ui->active_frame_rect
+                              : &ui->viewport_rect;
+  if (frame->w <= 0 || frame->h <= 0) {
+    return;
+  }
+
+  SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+  SDL_SetRenderDrawColor(renderer, 0, 0, 0, alpha);
+  SDL_RenderFillRect(renderer, frame);
 }
 
 static void render_af_reticle(SDL_Renderer *renderer, LiveUiController *ui,
@@ -1398,6 +1446,18 @@ static void render_live_popup(SDL_Renderer *renderer, LiveUiController *ui,
   }
 
   int panel_x = left_col_right + 10;
+  const char *title = spec->title;
+  int anchor_y = 56;
+  if (!ui->settings_visible && ui->active_popup == LIVE_POPUP_DRIVE &&
+      ui->top_btn_drive.w > 0) {
+    panel_x = ui->top_btn_drive.x;
+    anchor_y = ui->top_btn_drive.y + ui->top_btn_drive.h + 8;
+  } else if (spec->anchor_hud_id >= 0 &&
+             spec->anchor_hud_id < LIVE_HUD_BTN_COUNT &&
+             ui->hud_btn_rects[spec->anchor_hud_id].y > 0) {
+    anchor_y = ui->hud_btn_rects[spec->anchor_hud_id].y;
+  }
+
   int right_limit =
       (ui->btn_shutter.x > 0 ? ui->btn_shutter.x : (win_w - 110)) - 10;
   int max_panel_w = right_limit - panel_x;
@@ -1406,13 +1466,6 @@ static void render_live_popup(SDL_Renderer *renderer, LiveUiController *ui,
   }
   if (max_panel_w < 300) {
     max_panel_w = 300;
-  }
-
-  const char *title = spec->title;
-  int anchor_y = 56;
-  if (spec->anchor_hud_id >= 0 && spec->anchor_hud_id < LIVE_HUD_BTN_COUNT &&
-      ui->hud_btn_rects[spec->anchor_hud_id].y > 0) {
-    anchor_y = ui->hud_btn_rects[spec->anchor_hud_id].y;
   }
 
   /* Build list of buttons for the active popup */
@@ -1595,6 +1648,7 @@ bool live_ui_on_still_captured(LiveUiController *ui, CameraStream *camera,
   if (!ui) {
     return true;
   }
+  trigger_shutter_blackout(ui);
   return drive_controller_on_still_captured(&ui->drive, camera, &ui->audio,
                                             still, &ui->ev_step_index);
 }
@@ -1788,6 +1842,69 @@ static void render_bottom_status_bar(SDL_Renderer *renderer,
   }
 }
 
+static void render_confirm_dialog(SDL_Renderer *renderer, LiveUiController *ui,
+                                  int win_w, int win_h) {
+  ui->confirm_dlg_rect = (SDL_Rect){0, 0, 0, 0};
+  ui->confirm_btn_ok = (SDL_Rect){0, 0, 0, 0};
+  ui->confirm_btn_cancel = (SDL_Rect){0, 0, 0, 0};
+
+  if (!renderer || !ui || ui->confirm_dialog == LIVE_CONFIRM_NONE) {
+    return;
+  }
+
+  /* Dim full screen behind modal */
+  SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+  SDL_SetRenderDrawColor(renderer, 0, 0, 0, 150);
+  SDL_Rect full = {0, 0, win_w, win_h};
+  SDL_RenderFillRect(renderer, &full);
+
+  int dlg_w = 420;
+  if (dlg_w > win_w - 32) {
+    dlg_w = win_w - 32;
+  }
+  if (dlg_w < 260) {
+    dlg_w = 260;
+  }
+  int dlg_h = 164;
+  SDL_Rect dlg = {(win_w - dlg_w) / 2, (win_h - dlg_h) / 2, dlg_w, dlg_h};
+  ui->confirm_dlg_rect = dlg;
+
+  bool is_quit = (ui->confirm_dialog == LIVE_CONFIRM_QUIT);
+  SDL_Color bg = {22, 24, 30, 245};
+  SDL_Color border = is_quit ? (SDL_Color){255, 110, 110, 230}
+                             : (SDL_Color){255, 205, 80, 230};
+  SDL_Color title_col = is_quit ? (SDL_Color){255, 150, 150, 255}
+                                : (SDL_Color){255, 225, 120, 255};
+  SDL_Color body_col = {225, 232, 242, 245};
+
+  const char *title = is_quit ? "Quit RubusCam?" : "Reset All Settings?";
+  const char *body = is_quit ? "Exit the application and stop camera?"
+                             : "Restore exposure, WB, grid, aspect & drive?";
+  const char *ok_label = is_quit ? "Quit [Enter]" : "Reset [Enter]";
+  UiButtonStyle ok_style = is_quit ? UI_BTN_STYLE_DANGER : UI_BTN_STYLE_ACCENT;
+
+  text_renderer_draw_panel(renderer, &dlg, bg, border);
+  text_renderer_draw_text(renderer, title, dlg.x + 20, dlg.y + 18, title_col,
+                          NULL, NULL);
+  text_renderer_draw_text(renderer, body, dlg.x + 20, dlg.y + 52, body_col,
+                          NULL, NULL);
+
+  int btn_gap = 12;
+  int btn_w = (dlg.w - 40 - btn_gap) / 2;
+  int btn_h = 42;
+  int btn_y = dlg.y + dlg.h - btn_h - 18;
+
+  text_renderer_draw_button(
+      renderer, "Cancel [Esc]", dlg.x + 20, btn_y, btn_w, btn_h,
+      UI_BTN_STYLE_DEFAULT, live_btn_hovered(ui, &ui->confirm_btn_cancel),
+      live_btn_pressed(ui, &ui->confirm_btn_cancel), &ui->confirm_btn_cancel);
+
+  text_renderer_draw_button(
+      renderer, ok_label, dlg.x + 20 + btn_w + btn_gap, btn_y, btn_w, btn_h,
+      ok_style, live_btn_hovered(ui, &ui->confirm_btn_ok),
+      live_btn_pressed(ui, &ui->confirm_btn_ok), &ui->confirm_btn_ok);
+}
+
 void live_ui_render(LiveUiController *ui, SDL_Renderer *renderer,
                     CameraStream *camera, const CameraExposureStatus *status,
                     int pending_saves, int win_w, int win_h) {
@@ -1797,10 +1914,11 @@ void live_ui_render(LiveUiController *ui, SDL_Renderer *renderer,
 
   bool af_supported = camera_stream_is_af_supported(camera);
 
-  /* 1. Aspect ratio mask, composition guide grid, Touch AF reticle, and Drive
-   * status overlays */
+  /* 1. Aspect ratio mask, composition guide grid, shutter blackout, Touch AF
+   * reticle, and Drive status overlays */
   render_aspect_mask(renderer, ui);
   render_composition_grid(renderer, ui);
+  render_shutter_blackout(renderer, ui);
   render_af_reticle(renderer, ui, camera);
   render_drive_status_overlay(renderer, ui);
 
@@ -1847,10 +1965,14 @@ void live_ui_render(LiveUiController *ui, SDL_Renderer *renderer,
   int right_col_w = 98;
   int right_col_x = win_w - right_col_w - 12;
 
-  text_renderer_draw_button(
-      renderer, "Quit [Q]", right_col_x, ty, right_col_w, th,
-      UI_BTN_STYLE_DANGER, live_btn_hovered(ui, &ui->top_btn_quit),
-      live_btn_pressed(ui, &ui->top_btn_quit), &ui->top_btn_quit);
+  if (ui->settings_visible) {
+    text_renderer_draw_button(
+        renderer, "Quit [Q]", right_col_x, ty, right_col_w, th,
+        UI_BTN_STYLE_DANGER, live_btn_hovered(ui, &ui->top_btn_quit),
+        live_btn_pressed(ui, &ui->top_btn_quit), &ui->top_btn_quit);
+  } else {
+    ui->top_btn_quit = (SDL_Rect){0, 0, 0, 0};
+  }
 
   if (pending_saves > 0) {
     char save_lbl[48];
@@ -1934,51 +2056,65 @@ void live_ui_render(LiveUiController *ui, SDL_Renderer *renderer,
     if (ui->active_popup != LIVE_POPUP_DRIVE) {
       ui->active_popup = LIVE_POPUP_NONE;
     }
-    render_live_popup(renderer, ui, win_w, win_h);
+  } else {
+    int bx = 12;
+    int by = 56;
+    int avail_h = win_h - by - 10;
+    int bgap = avail_h >= 460 ? 5 : 3;
+    int bh = (avail_h - (LIVE_HUD_BTN_COUNT - 1) * bgap) / LIVE_HUD_BTN_COUNT;
+    if (bh > 38) {
+      bh = 38;
+    }
+    if (bh < 26) {
+      bh = 26;
+    }
+
+    char hud_labels[LIVE_HUD_BTN_COUNT][48];
+    int bw = 156;
+    for (int i = 0; i < LIVE_HUD_BTN_COUNT; ++i) {
+      HUD_BUTTON_SPECS[i].format_label(ui, status, hud_labels[i],
+                                       sizeof(hud_labels[i]));
+      int w = calc_button_width(hud_labels[i], bw);
+      if (w > bw) {
+        bw = w;
+      }
+    }
+
+    for (int i = 0; i < LIVE_HUD_BTN_COUNT; ++i) {
+      const LiveHudButtonSpec *spec = &HUD_BUTTON_SPECS[i];
+      UiButtonStyle style = UI_BTN_STYLE_DEFAULT;
+      if (spec->popup_type != LIVE_POPUP_NONE &&
+          ui->active_popup == spec->popup_type) {
+        style = UI_BTN_STYLE_ACTIVE;
+      } else if (spec->is_accent && spec->is_accent(ui, status)) {
+        style = UI_BTN_STYLE_ACCENT;
+      }
+      text_renderer_draw_button(renderer, hud_labels[i], bx, by, bw, bh, style,
+                                live_btn_hovered(ui, &ui->hud_btn_rects[i]),
+                                live_btn_pressed(ui, &ui->hud_btn_rects[i]),
+                                &r);
+      ui->hud_btn_rects[i] = r;
+      by += r.h + bgap;
+    }
+  }
+
+  /* 5. Active parameter popup selector and modal confirmation dialog */
+  render_live_popup(renderer, ui, win_w, win_h);
+  render_confirm_dialog(renderer, ui, win_w, win_h);
+}
+
+static void execute_confirm_dialog(LiveUiController *ui, CameraStream *camera) {
+  if (!ui) {
     return;
   }
-
-  int bx = 12;
-  int by = 56;
-  int avail_h = win_h - by - 10;
-  int bgap = avail_h >= 460 ? 5 : 3;
-  int bh = (avail_h - (LIVE_HUD_BTN_COUNT - 1) * bgap) / LIVE_HUD_BTN_COUNT;
-  if (bh > 38) {
-    bh = 38;
+  LiveConfirmDialogType dlg = ui->confirm_dialog;
+  ui->confirm_dialog = LIVE_CONFIRM_NONE;
+  if (dlg == LIVE_CONFIRM_QUIT) {
+    live_ui_cancel_active_drive(ui, camera);
+    ui->quit_requested = true;
+  } else if (dlg == LIVE_CONFIRM_RESET) {
+    live_ui_reset_all(ui, camera);
   }
-  if (bh < 26) {
-    bh = 26;
-  }
-
-  char hud_labels[LIVE_HUD_BTN_COUNT][48];
-  int bw = 156;
-  for (int i = 0; i < LIVE_HUD_BTN_COUNT; ++i) {
-    HUD_BUTTON_SPECS[i].format_label(ui, status, hud_labels[i],
-                                     sizeof(hud_labels[i]));
-    int w = calc_button_width(hud_labels[i], bw);
-    if (w > bw) {
-      bw = w;
-    }
-  }
-
-  for (int i = 0; i < LIVE_HUD_BTN_COUNT; ++i) {
-    const LiveHudButtonSpec *spec = &HUD_BUTTON_SPECS[i];
-    UiButtonStyle style = UI_BTN_STYLE_DEFAULT;
-    if (spec->popup_type != LIVE_POPUP_NONE &&
-        ui->active_popup == spec->popup_type) {
-      style = UI_BTN_STYLE_ACTIVE;
-    } else if (spec->is_accent && spec->is_accent(ui, status)) {
-      style = UI_BTN_STYLE_ACCENT;
-    }
-    text_renderer_draw_button(renderer, hud_labels[i], bx, by, bw, bh, style,
-                              live_btn_hovered(ui, &ui->hud_btn_rects[i]),
-                              live_btn_pressed(ui, &ui->hud_btn_rects[i]), &r);
-    ui->hud_btn_rects[i] = r;
-    by += r.h + bgap;
-  }
-
-  /* 5. Active parameter popup selector next to the left parameter column */
-  render_live_popup(renderer, ui, win_w, win_h);
 }
 
 bool live_ui_handle_key(LiveUiController *ui, CameraStream *camera,
@@ -1987,6 +2123,22 @@ bool live_ui_handle_key(LiveUiController *ui, CameraStream *camera,
                         const SDL_KeyboardEvent *key_event) {
   if (!ui || !camera || !key_event) {
     return false;
+  }
+
+  if (ui->confirm_dialog != LIVE_CONFIRM_NONE) {
+    switch (key_event->keysym.sym) {
+    case SDLK_ESCAPE:
+    case SDLK_n:
+      ui->confirm_dialog = LIVE_CONFIRM_NONE;
+      return true;
+    case SDLK_RETURN:
+    case SDLK_KP_ENTER:
+    case SDLK_y:
+      execute_confirm_dialog(ui, camera);
+      return true;
+    default:
+      return true;
+    }
   }
 
   bool shift_held = (key_event->keysym.mod & KMOD_SHIFT) != 0;
@@ -2117,6 +2269,16 @@ void live_ui_handle_pointer_down(LiveUiController *ui, CameraStream *camera,
   if (!ui) {
     return;
   }
+  if (ui->confirm_dialog != LIVE_CONFIRM_NONE) {
+    if (button == SDL_BUTTON_LEFT) {
+      ui->pointer.x = x;
+      ui->pointer.y = y;
+      ui->pointer.down = true;
+      ui->pointer.down_x = x;
+      ui->pointer.down_y = y;
+    }
+    return;
+  }
   if (button == SDL_BUTTON_LEFT) {
     ui->pointer.x = x;
     ui->pointer.y = y;
@@ -2157,6 +2319,19 @@ void live_ui_handle_pointer_up(LiveUiController *ui, CameraStream *camera,
   ui->pointer.down = false;
 
   if (drive_controller_handle_burst_pointer_up(&ui->drive, camera)) {
+    return;
+  }
+
+  if (ui->confirm_dialog != LIVE_CONFIRM_NONE) {
+    if (ui_rect_clicked(&ui->confirm_btn_ok, sx, sy, x, y)) {
+      execute_confirm_dialog(ui, camera);
+      return;
+    }
+    if (ui_rect_clicked(&ui->confirm_btn_cancel, sx, sy, x, y) ||
+        !ui_rect_contains(&ui->confirm_dlg_rect, x, y)) {
+      ui->confirm_dialog = LIVE_CONFIRM_NONE;
+      return;
+    }
     return;
   }
 
@@ -2208,13 +2383,14 @@ void live_ui_handle_pointer_up(LiveUiController *ui, CameraStream *camera,
   }
 
   if (ui_rect_clicked(&ui->top_btn_reset, sx, sy, x, y)) {
-    live_ui_reset_all(ui, camera);
+    ui->active_popup = LIVE_POPUP_NONE;
+    ui->confirm_dialog = LIVE_CONFIRM_RESET;
     return;
   }
 
   if (ui_rect_clicked(&ui->top_btn_quit, sx, sy, x, y)) {
-    live_ui_cancel_active_drive(ui, camera);
-    ui->quit_requested = true;
+    ui->active_popup = LIVE_POPUP_NONE;
+    ui->confirm_dialog = LIVE_CONFIRM_QUIT;
     return;
   }
 
@@ -2264,7 +2440,8 @@ void live_ui_handle_pointer_up(LiveUiController *ui, CameraStream *camera,
 
 void live_ui_handle_wheel(LiveUiController *ui, CameraStream *camera,
                           int wheel_y, int pointer_x, int pointer_y) {
-  if (!ui || !camera || wheel_y == 0) {
+  if (!ui || !camera || wheel_y == 0 ||
+      ui->confirm_dialog != LIVE_CONFIRM_NONE) {
     return;
   }
   handle_live_wheel_or_step(ui, camera, wheel_y > 0 ? 1 : -1, pointer_x,
