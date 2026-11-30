@@ -404,62 +404,28 @@ static void hud_step_ev(LiveUiController *ui, CameraStream *camera, int dir) {
 static void hud_fmt_wb(const LiveUiController *ui,
                        const CameraExposureStatus *status, char *buf,
                        size_t buf_size) {
-  (void)status;
-  snprintf(buf, buf_size, "WB:%s", WB_PRESETS[ui->wb_preset_index].ui_label);
+  int actual_k = (status->actual_colour_temp_k > 0)
+                     ? ((status->actual_colour_temp_k + 50) / 100) * 100
+                     : 5500;
+  if (ui->awb_locked) {
+    snprintf(buf, buf_size, "WB:LOCK(%dK)", actual_k);
+  } else if (WB_PRESETS[ui->wb_preset_index].mode == CAMERA_WB_MODE_KELVIN) {
+    snprintf(buf, buf_size, "WB:%dK[M]", ui->wb_kelvin_value);
+  } else if (WB_PRESETS[ui->wb_preset_index].mode == CAMERA_WB_MODE_AUTO) {
+    snprintf(buf, buf_size, "WB:AWB(%dK)", actual_k);
+  } else {
+    snprintf(buf, buf_size, "WB:%s", WB_PRESETS[ui->wb_preset_index].ui_label);
+  }
 }
 
 static bool hud_accent_wb(const LiveUiController *ui,
                           const CameraExposureStatus *status) {
   (void)status;
-  return ui->wb_preset_index != 0;
+  return ui->awb_locked || ui->wb_preset_index != 0;
 }
 
 static void hud_step_wb(LiveUiController *ui, CameraStream *camera, int dir) {
   live_ui_set_wb_index(ui, camera, ui->wb_preset_index + dir);
-}
-
-static void hud_fmt_temp(const LiveUiController *ui,
-                         const CameraExposureStatus *status, char *buf,
-                         size_t buf_size) {
-  int disp_k = (WB_PRESETS[ui->wb_preset_index].mode == CAMERA_WB_MODE_KELVIN)
-                   ? ui->wb_kelvin_value
-                   : (status->actual_colour_temp_k > 0
-                          ? ((status->actual_colour_temp_k + 50) / 100) * 100
-                          : 5500);
-  snprintf(buf, buf_size, "K:%dK", disp_k);
-}
-
-static bool hud_accent_temp(const LiveUiController *ui,
-                            const CameraExposureStatus *status) {
-  (void)status;
-  return WB_PRESETS[ui->wb_preset_index].mode == CAMERA_WB_MODE_KELVIN;
-}
-
-static void hud_step_temp(LiveUiController *ui, CameraStream *camera, int dir) {
-  live_ui_set_kelvin(ui, camera, ui->wb_kelvin_value + dir * 500);
-}
-
-static void hud_fmt_lock(const LiveUiController *ui,
-                         const CameraExposureStatus *status, char *buf,
-                         size_t buf_size) {
-  (void)status;
-  snprintf(buf, buf_size, "%s", ui->awb_locked ? "AWB:LOCK" : "AWB:Free");
-}
-
-static bool hud_accent_lock(const LiveUiController *ui,
-                            const CameraExposureStatus *status) {
-  (void)status;
-  return ui->awb_locked;
-}
-
-static void hud_click_lock(LiveUiController *ui, CameraStream *camera) {
-  ui->active_popup = LIVE_POPUP_NONE;
-  live_ui_toggle_awb_lock(ui, camera);
-}
-
-static void hud_step_lock(LiveUiController *ui, CameraStream *camera, int dir) {
-  (void)dir;
-  live_ui_toggle_awb_lock(ui, camera);
 }
 
 static void hud_fmt_met(const LiveUiController *ui,
@@ -540,10 +506,6 @@ static const LiveHudButtonSpec HUD_BUTTON_SPECS[LIVE_HUD_BTN_COUNT] = {
      hud_step_ev},
     {LIVE_HUD_BTN_WB, LIVE_POPUP_WB, hud_fmt_wb, hud_accent_wb, NULL,
      hud_step_wb},
-    {LIVE_HUD_BTN_TEMP, LIVE_POPUP_TEMP, hud_fmt_temp, hud_accent_temp, NULL,
-     hud_step_temp},
-    {LIVE_HUD_BTN_LOCK, LIVE_POPUP_NONE, hud_fmt_lock, hud_accent_lock,
-     hud_click_lock, hud_step_lock},
     {LIVE_HUD_BTN_MET, LIVE_POPUP_MET, hud_fmt_met, hud_accent_met, NULL,
      hud_step_met},
     {LIVE_HUD_BTN_QUAL, LIVE_POPUP_QUAL, hud_fmt_qual, NULL, NULL,
@@ -992,18 +954,6 @@ static void iso_popup_select(LiveUiController *ui, CameraStream *camera,
   live_ui_set_iso_index(ui, camera, idx);
 }
 
-static int wb_popup_count(void) { return WB_PRESET_COUNT; }
-static void wb_popup_fmt(int idx, char *buf, size_t buf_size) {
-  snprintf(buf, buf_size, "%s", WB_PRESETS[idx].ui_label);
-}
-static bool wb_popup_sel(const LiveUiController *ui, int idx) {
-  return ui->wb_preset_index == idx && !ui->awb_locked;
-}
-static void wb_popup_select(LiveUiController *ui, CameraStream *camera,
-                            int idx) {
-  live_ui_set_wb_index(ui, camera, idx);
-}
-
 static int met_popup_count(void) { return METERING_PRESET_COUNT; }
 static void met_popup_fmt(int idx, char *buf, size_t buf_size) {
   snprintf(buf, buf_size, "%s", METERING_PRESETS[idx].ui_label);
@@ -1059,8 +1009,6 @@ static const PresetPopupDesc POPUP_DESC_SS = {ss_popup_count, ss_popup_fmt,
                                             ss_popup_sel, ss_popup_select, 88};
 static const PresetPopupDesc POPUP_DESC_ISO = {
     iso_popup_count, iso_popup_fmt, iso_popup_sel, iso_popup_select, 86};
-static const PresetPopupDesc POPUP_DESC_WB = {wb_popup_count, wb_popup_fmt,
-                                            wb_popup_sel, wb_popup_select, 90};
 static const PresetPopupDesc POPUP_DESC_MET = {
     met_popup_count, met_popup_fmt, met_popup_sel, met_popup_select, 116};
 static const PresetPopupDesc POPUP_DESC_QUAL = {
@@ -1071,7 +1019,7 @@ static const PresetPopupDesc POPUP_DESC_ASPECT = {
     aspect_popup_count, aspect_popup_fmt, aspect_popup_sel, aspect_popup_select,
     96};
 
-/* Custom popup builders and click handlers (EV, TEMP, DRIVE) */
+/* Custom popup builders and click handlers (EV, WB, DRIVE) */
 static void popup_build_ev(LiveUiController *ui, PopupItemList *list) {
   popup_items_add(list, "- 1/3 EV", 96, UI_BTN_STYLE_DEFAULT,
                   &ui->popup_btn_minus, false);
@@ -1131,57 +1079,95 @@ static bool popup_click_ev(LiveUiController *ui, CameraStream *camera, int sx,
   return false;
 }
 
-static void popup_build_temp(LiveUiController *ui, PopupItemList *list) {
-  popup_items_add(list, "- 500K", 92, UI_BTN_STYLE_DEFAULT,
-                  &ui->popup_btn_minus, false);
-  char reset_lbl[48];
-  snprintf(reset_lbl, sizeof(reset_lbl), "5500K (Now: %dK)",
-           ui->wb_kelvin_value);
-  popup_items_add(list, reset_lbl, 168,
-                  ui->wb_kelvin_value == 5500 ? UI_BTN_STYLE_ACTIVE
-                                              : UI_BTN_STYLE_DEFAULT,
-                  &ui->popup_btn_reset, false);
-  popup_items_add(list, "+ 500K", 92, UI_BTN_STYLE_DEFAULT,
-                  &ui->popup_btn_plus, false);
+static void popup_build_wb(LiveUiController *ui, PopupItemList *list) {
+  for (int i = 0; i < WB_PRESET_COUNT; ++i) {
+    popup_add_option(ui, list, WB_PRESETS[i].ui_label, 90,
+                     (ui->wb_preset_index == i && !ui->awb_locked)
+                         ? UI_BTN_STYLE_ACTIVE
+                         : UI_BTN_STYLE_DEFAULT,
+                     false);
+  }
 
-  for (int i = 0; i < KELVIN_QUICK_PRESET_COUNT; ++i) {
-    char lbl[48];
-    snprintf(lbl, sizeof(lbl), "%dK", KELVIN_QUICK_PRESETS[i]);
-    popup_add_option(
-        ui, list, lbl, 76,
-        (WB_PRESETS[ui->wb_preset_index].mode == CAMERA_WB_MODE_KELVIN &&
-         ui->wb_kelvin_value == KELVIN_QUICK_PRESETS[i])
-            ? UI_BTN_STYLE_ACTIVE
-            : UI_BTN_STYLE_DEFAULT,
-        (i == 0));
+  popup_items_add(list,
+                  ui->awb_locked ? "AWB Lock: LOCKED [L]"
+                                 : "AWB Lock: OFF [L]",
+                  196,
+                  ui->awb_locked ? UI_BTN_STYLE_ACCENT : UI_BTN_STYLE_DEFAULT,
+                  &ui->popup_btn_toggle, true);
+
+  if (WB_PRESETS[ui->wb_preset_index].mode == CAMERA_WB_MODE_KELVIN) {
+    popup_items_add(list, "- 500K", 92, UI_BTN_STYLE_DEFAULT,
+                    &ui->popup_btn_minus, true);
+    char reset_lbl[48];
+    snprintf(reset_lbl, sizeof(reset_lbl), "5500K (Now: %dK)",
+             ui->wb_kelvin_value);
+    popup_items_add(
+        list, reset_lbl, 168,
+        (!ui->awb_locked && ui->wb_kelvin_value == 5500) ? UI_BTN_STYLE_ACTIVE
+                                                         : UI_BTN_STYLE_DEFAULT,
+        &ui->popup_btn_reset, false);
+    popup_items_add(list, "+ 500K", 92, UI_BTN_STYLE_DEFAULT,
+                    &ui->popup_btn_plus, false);
+
+    for (int i = 0; i < KELVIN_QUICK_PRESET_COUNT; ++i) {
+      char lbl[48];
+      snprintf(lbl, sizeof(lbl), "%dK", KELVIN_QUICK_PRESETS[i]);
+      popup_add_sub_option(
+          ui, list, lbl, 76,
+          (!ui->awb_locked && ui->wb_kelvin_value == KELVIN_QUICK_PRESETS[i])
+              ? UI_BTN_STYLE_ACTIVE
+              : UI_BTN_STYLE_DEFAULT,
+          (i == 0));
+    }
   }
 }
 
-static bool popup_click_temp(LiveUiController *ui, CameraStream *camera, int sx,
-                             int sy, int x, int y) {
-  if (ui_rect_clicked(&ui->popup_btn_minus, sx, sy, x, y)) {
-    live_ui_set_kelvin(ui, camera, ui->wb_kelvin_value - 500);
-    return true;
+static bool popup_click_wb(LiveUiController *ui, CameraStream *camera, int sx,
+                           int sy, int x, int y) {
+  int wb_opt_limit = ui->popup_opt_count;
+  if (wb_opt_limit > WB_PRESET_COUNT) {
+    wb_opt_limit = WB_PRESET_COUNT;
   }
-  if (ui_rect_clicked(&ui->popup_btn_plus, sx, sy, x, y)) {
-    live_ui_set_kelvin(ui, camera, ui->wb_kelvin_value + 500);
-    return true;
+  if (wb_opt_limit > LIVE_POPUP_MAX_OPTIONS) {
+    wb_opt_limit = LIVE_POPUP_MAX_OPTIONS;
   }
-  if (ui_rect_clicked(&ui->popup_btn_reset, sx, sy, x, y)) {
-    live_ui_set_kelvin(ui, camera, 5500);
-    return true;
-  }
-  int k_opt_limit = ui->popup_opt_count;
-  if (k_opt_limit > KELVIN_QUICK_PRESET_COUNT) {
-    k_opt_limit = KELVIN_QUICK_PRESET_COUNT;
-  }
-  if (k_opt_limit > LIVE_POPUP_MAX_OPTIONS) {
-    k_opt_limit = LIVE_POPUP_MAX_OPTIONS;
-  }
-  for (int i = 0; i < k_opt_limit; ++i) {
+  for (int i = 0; i < wb_opt_limit; ++i) {
     if (ui_rect_clicked(&ui->popup_opt_rects[i], sx, sy, x, y)) {
-      live_ui_set_kelvin(ui, camera, KELVIN_QUICK_PRESETS[i]);
+      live_ui_set_wb_index(ui, camera, i);
       return true;
+    }
+  }
+
+  if (ui_rect_clicked(&ui->popup_btn_toggle, sx, sy, x, y)) {
+    live_ui_toggle_awb_lock(ui, camera);
+    return true;
+  }
+
+  if (WB_PRESETS[ui->wb_preset_index].mode == CAMERA_WB_MODE_KELVIN) {
+    if (ui_rect_clicked(&ui->popup_btn_minus, sx, sy, x, y)) {
+      live_ui_set_kelvin(ui, camera, ui->wb_kelvin_value - 500);
+      return true;
+    }
+    if (ui_rect_clicked(&ui->popup_btn_plus, sx, sy, x, y)) {
+      live_ui_set_kelvin(ui, camera, ui->wb_kelvin_value + 500);
+      return true;
+    }
+    if (ui_rect_clicked(&ui->popup_btn_reset, sx, sy, x, y)) {
+      live_ui_set_kelvin(ui, camera, 5500);
+      return true;
+    }
+    int k_sub_limit = ui->popup_sub_count;
+    if (k_sub_limit > KELVIN_QUICK_PRESET_COUNT) {
+      k_sub_limit = KELVIN_QUICK_PRESET_COUNT;
+    }
+    if (k_sub_limit > LIVE_POPUP_MAX_SUB_OPTIONS) {
+      k_sub_limit = LIVE_POPUP_MAX_SUB_OPTIONS;
+    }
+    for (int i = 0; i < k_sub_limit; ++i) {
+      if (ui_rect_clicked(&ui->popup_sub_rects[i], sx, sy, x, y)) {
+        live_ui_set_kelvin(ui, camera, KELVIN_QUICK_PRESETS[i]);
+        return true;
+      }
     }
   }
   return false;
@@ -1303,10 +1289,8 @@ static const LivePopupSpec POPUP_SPECS[] = {
      NULL, NULL},
     {LIVE_POPUP_EV, "Exposure Compensation (EV) [Up / Down]", LIVE_HUD_BTN_EV,
      NULL, popup_build_ev, popup_click_ev},
-    {LIVE_POPUP_WB, "White Balance Mode [W]", LIVE_HUD_BTN_WB, &POPUP_DESC_WB,
-     NULL, NULL},
-    {LIVE_POPUP_TEMP, "Color Temperature (Kelvin) [K]", LIVE_HUD_BTN_TEMP, NULL,
-     popup_build_temp, popup_click_temp},
+    {LIVE_POPUP_WB, "White Balance [W / K / L]", LIVE_HUD_BTN_WB, NULL,
+     popup_build_wb, popup_click_wb},
     {LIVE_POPUP_MET, "AE Metering Mode [M]", LIVE_HUD_BTN_MET, &POPUP_DESC_MET,
      NULL, NULL},
     {LIVE_POPUP_QUAL, "JPEG Quality [J]", LIVE_HUD_BTN_QUAL, &POPUP_DESC_QUAL,
@@ -1385,6 +1369,7 @@ static void render_live_popup(SDL_Renderer *renderer, LiveUiController *ui,
   ui->popup_btn_minus = (SDL_Rect){0, 0, 0, 0};
   ui->popup_btn_plus = (SDL_Rect){0, 0, 0, 0};
   ui->popup_btn_reset = (SDL_Rect){0, 0, 0, 0};
+  ui->popup_btn_toggle = (SDL_Rect){0, 0, 0, 0};
   ui->popup_sub_minus = (SDL_Rect){0, 0, 0, 0};
   ui->popup_sub_plus = (SDL_Rect){0, 0, 0, 0};
   ui->popup_sub_reset = (SDL_Rect){0, 0, 0, 0};
@@ -1548,6 +1533,11 @@ static void handle_live_wheel_or_step(LiveUiController *ui,
   }
   if (ui->active_popup == LIVE_POPUP_DRIVE) {
     live_ui_set_drive_index(ui, camera, ui->drive.mode_index + dir);
+    return;
+  }
+  if (ui->active_popup == LIVE_POPUP_WB &&
+      WB_PRESETS[ui->wb_preset_index].mode == CAMERA_WB_MODE_KELVIN) {
+    live_ui_set_kelvin(ui, camera, ui->wb_kelvin_value + dir * 500);
     return;
   }
   for (int i = 0; i < LIVE_HUD_BTN_COUNT; ++i) {

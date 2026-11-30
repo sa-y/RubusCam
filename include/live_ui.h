@@ -32,12 +32,11 @@ typedef enum LivePopupType {
   LIVE_POPUP_ISO = 2,
   LIVE_POPUP_EV = 3,
   LIVE_POPUP_WB = 4,
-  LIVE_POPUP_TEMP = 5,
-  LIVE_POPUP_MET = 6,
-  LIVE_POPUP_QUAL = 7,
-  LIVE_POPUP_GRID = 8,
-  LIVE_POPUP_ASPECT = 9,
-  LIVE_POPUP_DRIVE = 10
+  LIVE_POPUP_MET = 5,
+  LIVE_POPUP_QUAL = 6,
+  LIVE_POPUP_GRID = 7,
+  LIVE_POPUP_ASPECT = 8,
+  LIVE_POPUP_DRIVE = 9
 } LivePopupType;
 
 /*
@@ -48,8 +47,6 @@ typedef enum LiveHudButtonId {
   LIVE_HUD_BTN_ISO,
   LIVE_HUD_BTN_EV,
   LIVE_HUD_BTN_WB,
-  LIVE_HUD_BTN_TEMP,
-  LIVE_HUD_BTN_LOCK,
   LIVE_HUD_BTN_MET,
   LIVE_HUD_BTN_QUAL,
   LIVE_HUD_BTN_GRID,
@@ -119,6 +116,7 @@ typedef struct LiveUiController {
   SDL_Rect popup_btn_minus;
   SDL_Rect popup_btn_plus;
   SDL_Rect popup_btn_reset;
+  SDL_Rect popup_btn_toggle;
   SDL_Rect popup_sub_minus;
   SDL_Rect popup_sub_plus;
   SDL_Rect popup_sub_reset;
